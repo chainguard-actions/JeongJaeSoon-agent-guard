@@ -1,0 +1,235 @@
+"""Writes tests/fixtures/native-hook-differential.json, the corpus that
+compares AGENT_GUARD_NATIVE_HOOKS=on with the shell CLI through the launcher:
+
+    python3 -I native/hook-core/corpus.py tests/fixtures/cli-differential.json \
+        tests/fixtures/native-hook-differential.json \
+        plugins/agent-guard/config/deny-read-paths.txt \
+        tests/fixtures/native-hook-helper-control.json \
+        tests/fixtures/native-hook-policy-pack.json
+
+The fourth file is the control: a helper stand-in that records its calls in a
+file the helper allowlist does not name, so the differential must report the
+second call a deferred scan makes there. The fifth holds the policy pack
+cases and the personal settings file, for a launcher without its own checks
+of them: the core must leave every call to the CLI while a pack may be
+installed or a settings file exists.
+
+Every case starts with a clean Read, so the state a warm session has exists
+and the step after it is one the native core can answer.
+"""
+import json, sys, copy
+src, out, deny, control, packs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+corpus = json.load(open(src))
+def ev(tool_input, tool='Read'):
+    return {"hook_event_name": "PreToolUse", "session_id": "parity", "cwd": "{{REPO}}",
+            "tool_name": tool, "tool_input": tool_input}
+# A clean Read leaves the probe cache and the reap marker a warm session has,
+# so the step after it is one the native core can answer.
+warm = {"args": ["hook-pre-tool"], "input": ev({"file_path": "{{REPO}}/README.md"})}
+def in_scope(case):
+    st = case["steps"][0]
+    inp = st.get("input")
+    if st["args"][0] == "hook-user-prompt":
+        return True
+    return st["args"][0] == "hook-pre-tool" and isinstance(inp, dict) and inp.get("tool_name") in ("Read", "Write", "Edit")
+cases = []
+for case in corpus:
+    if in_scope(case):
+        c = copy.deepcopy(case)
+        c["name"] = "warm-" + c["name"]
+        c["steps"] = [warm] + c["steps"]
+        cases.append(c)
+extra = [
+    ("read-relative", {"file_path": "src/lib.js"}, {}),
+    ("read-dot-slash", {"file_path": "./src/lib.js"}, {}),
+    ("read-tilde", {"file_path": "~/notes.txt"}, {}),
+    ("read-file-url", {"file_path": "file://{{REPO}}/src/lib.js"}, {}),
+    ("read-missing", {"file_path": "{{REPO}}/missing/none.txt"}, {}),
+    ("read-ssh-config", {"file_path": "{{REPO}}/.ssh/config"}, {".ssh/config": "Host x\n"}),
+    ("read-protected-ancestor", {"file_path": "{{REPO}}/.aws/sub/file.txt"}, {}),
+    ("read-key-file", {"file_path": "{{REPO}}/id_rsa"}, {}),
+    ("read-env-example-file", {"file_path": "{{REPO}}/.env.example"}, {".env.example": "MODE=\n"}),
+    ("read-extra-fields", {"file_path": "{{REPO}}/src/lib.js", "offset": 1, "limit": 5}, {}),
+    ("read-array-leaf", {"file_path": "{{REPO}}/src/lib.js", "more": ["{{REPO}}/.env"]}, {}),
+    ("read-nested-clean", {"file_path": "{{REPO}}/src/lib.js", "more": {"a": ["x", "y"]}}, {}),
+    ("read-newline-path", {"file_path": "{{REPO}}/src/lib.js\n.env"}, {}),
+    ("read-empty-input", {}, {}),
+    ("read-empty-path", {"file_path": ""}, {}),
+    ("read-parent-dots", {"file_path": "{{REPO}}/src/../.env"}, {}),
+    ("read-trailing-slash", {"file_path": "{{REPO}}/src/"}, {}),
+    # Only a directory above the file matches a rule.
+    ("read-under-pem-dir", {"file_path": "{{REPO}}/certs.pem/readme.txt"}, {"certs.pem/readme.txt": "plain\n"}),
+    ("read-under-missing-pem-dir", {"file_path": "{{REPO}}/gone.pem/readme.txt"}, {}),
+]
+for name, tool_input, files in extra:
+    c = {"name": name, "steps": [warm, {"args": ["hook-pre-tool"], "input": ev(tool_input)}]}
+    if files:
+        c["files"] = files
+    cases.append(c)
+cases.append({"name": "read-string-input", "steps": [warm, {"args": ["hook-pre-tool"],
+              "input": ev(json.dumps({"file_path": "{{REPO}}/src/lib.js"}))}]})
+cases.append({"name": "read-no-tool-input", "steps": [warm, {"args": ["hook-pre-tool"],
+              "input": {"hook_event_name": "PreToolUse", "session_id": "parity", "cwd": "{{REPO}}", "tool_name": "Read"}}]})
+cases.append({"name": "grep-clean", "steps": [warm, {"args": ["hook-pre-tool"],
+              "input": ev({"pattern": "TODO", "path": "{{REPO}}/src"}, "Grep")}]})
+cases.append({"name": "read-twice-then-protected", "steps": [warm,
+              {"args": ["hook-pre-tool"], "input": ev({"file_path": "{{REPO}}/src/lib.js"})},
+              {"args": ["hook-pre-tool"], "input": ev({"file_path": "{{REPO}}/.env"})}]})
+cases.append({"name": "codex-read-clean", "host": "codex", "steps": [warm,
+              {"args": ["hook-pre-tool"], "input": ev({"file_path": "{{REPO}}/src/lib.js"})}]})
+# One Read per deny-read-paths rule, of a path that rule matches: the shell
+# blocks each, and the native core must defer each.
+def glob(p, s):
+    if not p:
+        return not s
+    if p[0] == "*":
+        return any(glob(p[1:], s[i:]) for i in range(len(s) + 1))
+    return bool(s) and (p[0] == "?" or p[0] == s[0]) and glob(p[1:], s[1:])
+rules = [l for l in open(deny).read().split("\n") if l and not l.startswith("#")]
+for i, rule in enumerate(rules):
+    name = rule.replace("*", "x").replace("?", "a")
+    path = name if rule.startswith("/") else "{{REPO}}/" + name
+    target = path.replace("{{REPO}}", "/r")
+    assert glob(rule, target) or glob("*/" + rule, target), rule
+    cases.append({"name": "deny-rule-%02d" % (i + 1), "rule": i + 1,
+                  "steps": [warm, {"args": ["hook-pre-tool"], "input": ev({"file_path": path}), "deny": True}]})
+# The last step of these blocks on a deny match: the differential tool fails
+# when the shell stops blocking one, or the native core does not defer it at
+# its protected-path check.
+cases.append({"name": "shell-init-marker-read-protected", "env": {"AGENT_GUARD_SHELL_INIT_VERSION": "3.0.0"},
+              "steps": [warm, {"args": ["hook-pre-tool"], "input": ev({"file_path": "{{REPO}}/.env"})}]})
+deny_cases = {"warm-pre-read-protected-path", "shell-init-marker-read-protected", "warm-unicode-pre-read-protected-path",
+              "read-ssh-config", "read-key-file", "read-array-leaf", "read-newline-path",
+              "read-parent-dots", "read-under-pem-dir", "read-under-missing-pem-dir",
+              "read-twice-then-protected"}
+named = {c["name"]: c for c in cases}
+assert deny_cases <= named.keys(), deny_cases - named.keys()
+for name in deny_cases:
+    named[name]["steps"][-1]["deny"] = True
+# Non-ASCII or control bytes in a path: the core defers before its
+# protected-path check.
+for name in ("warm-unicode-pre-read-protected-path", "read-newline-path"):
+    named[name]["steps"][-1]["deny"] = "leaf-bytes"
+# Write and Edit: the core answers a clean scan of the bytes the CLI scans,
+# and defers anything else; each step names the line the core must trace.
+def wr(content, path="{{REPO}}/notes.txt", tool="Write", key="content", extra=None):
+    ti = {}
+    if path is not None:
+        ti["file_path"] = path
+    if content is not None or key == "content-null":
+        ti[key if key != "content-null" else "content"] = content
+    ti.update(extra or {})
+    return ev(ti, tool)
+korean = "".join(chr(c) for c in (0xD55C, 0xAE00, 0x20, 0xBA54, 0xBAA8))
+write_cases = [
+    ("write-trailing-newlines", wr("line one\nline two\n\n\n"), "allow", {}),
+    ("write-crlf", wr("one\r\ntwo\r\n"), "allow", {}),
+    ("write-leading-newlines", wr("\n\nafter blank lines"), "allow", {}),
+    ("write-tab-escape", wr("a\tb" + chr(27) + "[0m c"), "allow", {}),
+    ("write-unicode", wr(korean + " " + chr(0x1F600) + "\n"), "allow", {}),
+    ("write-no-path", wr("plain text", path=None), "allow", {}),
+    ("write-path-key", ev({"path": "{{REPO}}/notes.txt", "content": "plain"}, "Write"), "allow", {}),
+    ("write-path-null", ev({"file_path": None, "path": "{{REPO}}/go.sum", "content": "plain"}, "Write"), "defer lockfile", {}),
+    ("write-empty", wr(""), "allow", {}),
+    ("write-only-newlines", wr("\n\n\n"), "allow", {}),
+    ("write-null-content", wr(None, key="content-null"), "allow", {}),
+    ("write-no-content", wr(None), "allow", {}),
+    ("write-65536", wr("{{TEXT_65536}}"), "allow", {}),
+    ("write-65537", wr("{{TEXT_65537}}"), "allow", {}),
+    ("write-250000", wr("{{TEXT_250000}}"), "allow", {}),
+    ("write-over-input-limit", wr("{{TEXT_270000}}"), "defer input-size", {}),
+    ("write-go-sum", wr("plain", path="{{REPO}}/go.sum"), "defer lockfile", {}),
+    ("write-package-lock", wr("{}", path="{{REPO}}/package-lock.json"), "defer lockfile", {}),
+    ("write-yarn-lock", wr("plain", path="{{REPO}}/sub/yarn.lock"), "defer lockfile", {}),
+    ("write-cargo-lock", wr("plain", path="Cargo.lock"), "defer lockfile", {}),
+    ("write-uv-lock", wr("plain", path="{{REPO}}/uv.lock\n"), "defer lockfile", {}),
+    ("write-lock-like", wr("plain", path="{{REPO}}/go.sum.bak"), "allow", {}),
+    ("write-nul", wr("a" + chr(0) + "b"), "defer text-bytes", {}),
+    ("write-number", wr(3), "defer tool-input", {}),
+    ("write-true", wr(True), "defer tool-input", {}),
+    ("write-token", wr("token = {{TOKEN}}\n"), "defer scan-finding", {}),
+    ("write-key-block", wr("{{KEY_BLOCK}}"), "defer scan-finding", {}),
+    ("write-string-input", ev(json.dumps({"file_path": "{{REPO}}/a.txt", "content": "x"}), "Write"), "defer tool-input", {}),
+    ("edit-clean", wr("new text\n", tool="Edit", key="new_string", extra={"old_string": "old"}), "allow", {}),
+    ("edit-empty", wr("", tool="Edit", key="new_string", extra={"old_string": "old"}), "allow", {}),
+    ("edit-lockfile", wr("plain", path="{{REPO}}/go.sum", tool="Edit", key="new_string", extra={"old_string": "o"}), "allow", {}),
+    ("edit-token", wr("{{TOKEN}}", tool="Edit", key="new_string", extra={"old_string": "o"}), "defer scan-finding", {}),
+    ("multiedit", ev({"file_path": "{{REPO}}/a.txt", "edits": [{"old_string": "a", "new_string": "b"}]}, "MultiEdit"), "defer tool", {}),
+    ("notebookedit", ev({"notebook_path": "{{REPO}}/a.ipynb", "new_source": "x"}, "NotebookEdit"), "defer tool", {}),
+    # The helper client, installed where setup --install-gitleaks-helper puts
+    # it (the case's helper field): a stand-in that records each call in a
+    # file the helper owns, the same turned off, one that cannot run, and the
+    # recorded checksums with no client.
+    ("helper-clean", wr("plain"), "allow", {}, "listed"),
+    ("helper-finding", wr("{{TOKEN}}"), "defer scan-finding", {}, "listed"),
+    ("helper-unlisted-clean", wr("plain"), "allow", {}, "unlisted"),
+    ("helper-off", wr("plain"), "allow", {"AGENT_GUARD_GITLEAKS_HELPER": "off"}, "listed"),
+    ("helper-not-executable", wr("plain"), "allow", {}, "not-executable"),
+    ("helper-missing", wr("plain"), "allow", {}, "sums-only"),
+    # Only the personal settings file names a client, a trace file or another
+    # gitleaks directory; the CLI ignores one in the environment, and the core
+    # leaves such a call to it.
+    ("helper-path", wr("plain"), "defer env-setting",
+     {"AGENT_GUARD_GITLEAKS_HELPER": "/nonexistent/agent-guard-scan"}, "listed"),
+    ("helper-trace", wr("plain"), "defer env-setting",
+     {"AGENT_GUARD_GITLEAKS_HELPER_TRACE": "/nonexistent/helper-trace"}, "listed"),
+    ("gitleaks-bin-dir", wr("plain"), "defer env-setting", {"AGENT_GUARD_GITLEAKS_BIN_DIR": "/nonexistent/bin"}),
+    # The marker the shell integration exports reaches every hook of a session
+    # started from such a shell, and only SessionStart reads it: the core
+    # answers as without it. A setting it does not know is left to the CLI.
+    ("shell-init-marker-write", wr("plain"), "allow", {"AGENT_GUARD_SHELL_INIT_VERSION": "3.0.0"}),
+    ("shell-init-marker-read", ev({"file_path": "{{REPO}}/src/lib.js"}), "allow", {"AGENT_GUARD_SHELL_INIT_VERSION": "3.0.0"}),
+    ("shell-init-marker-finding", wr("{{TOKEN}}"), "defer scan-finding", {"AGENT_GUARD_SHELL_INIT_VERSION": "3.0.0"}),
+    ("unknown-setting", wr("plain"), "defer env-setting", {"AGENT_GUARD_UNKNOWN_SETTING": "1"}),
+]
+# Each case the core answers runs again through a helper stand-in whose file
+# is compared: it holds the scanner's arguments and the bytes it was given,
+# so the core must hand over the same bytes as the shell.
+write_cases += [(name + "-bytes", step_input, native, {}, "unlisted")
+                for name, step_input, native, env, *helper in write_cases if native == "allow" and not env and not helper]
+for name, step_input, native, env, *helper in write_cases:
+    c = {"name": name, "steps": [warm, {"args": ["hook-pre-tool"], "input": step_input, "native": native}]}
+    if env:
+        c["env"] = env
+    if helper:
+        c["helper"] = helper[0]
+    cases.append(c)
+# The clean Write and Edit cases taken from the CLI corpus are answered too.
+for name in ("warm-pre-write-clean", "warm-pre-edit-clean", "warm-pre-write-protected-path",
+             "warm-unicode-pre-write-clean"):
+    named[name]["steps"][-1]["native"] = "allow"
+print("rules", len(rules))
+json.dump(cases, open(out, "w"), indent=1, ensure_ascii=True)
+open(out, "a").write("\n")
+control_cases = [{"name": "helper-unlisted-finding", "helper": "unlisted",
+                  "steps": [warm, {"args": ["hook-pre-tool"], "input": wr("{{TOKEN}}"), "native": "defer scan-finding"}]}]
+json.dump(control_cases, open(control, "w"), indent=1, ensure_ascii=True)
+open(control, "a").write("\n")
+print(len(cases))
+# Policy packs in the personal layer, made by a command both sides run after
+# the warm Read. Directories that cannot be listed would stop the comparison
+# from reading the sandbox; the core's unit tests cover those.
+def packs_setup(script):
+    return {"args": ["exec", "--", "sh", "-c", 'p="$HOME/.config/agent-guard/policies"; ' + script], "stdin": ""}
+pack_steps = [wr("plain"), ev({"file_path": "{{REPO}}/src/lib.js"}),
+              wr("new text", tool="Edit", key="new_string", extra={"old_string": "old"})]
+pack_cases = []
+for name, script, native in [
+    ("pack-json", 'mkdir -p "$p" && : >"$p/x.json"', "defer policy-pack"),
+    ("pack-dangling-link", 'mkdir -p "$p" && ln -s missing.json "$p/x.json"', "defer policy-pack"),
+    # The CLI's glob skips a dot name; the core leaves it to the CLI anyway.
+    ("pack-dot-name", 'mkdir -p "$p" && : >"$p/.x.json"', "defer policy-pack"),
+    ("pack-directory-is-a-file", 'mkdir -p "$(dirname "$p")" && : >"$p"', "defer policy-pack"),
+    ("pack-directory-dangling-link", 'mkdir -p "$(dirname "$p")" && ln -s missing "$p"', "defer policy-pack"),
+    ("pack-readme-only", 'mkdir -p "$p" && : >"$p/README.md"', "allow"),
+    # The personal settings file beside the policy directory, which the core
+    # does not read either.
+    ("settings-file", 'mkdir -p "$(dirname "$p")" && : >"$(dirname "$p")/settings"', "defer personal-settings"),
+    ("settings-dangling-link", 'mkdir -p "$(dirname "$p")" && ln -s missing "$(dirname "$p")/settings"',
+     "defer personal-settings"),
+    ("pack-empty-directory", 'mkdir -p "$p"', "allow"),
+]:
+    pack_cases.append({"name": name, "steps": [warm, packs_setup(script)] +
+                       [{"args": ["hook-pre-tool"], "input": step, "native": native} for step in pack_steps]})
+json.dump(pack_cases, open(packs, "w"), indent=1, ensure_ascii=True)
+open(packs, "a").write("\n")
