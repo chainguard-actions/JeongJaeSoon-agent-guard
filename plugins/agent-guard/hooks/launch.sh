@@ -1,0 +1,579 @@
+#!/usr/bin/env sh
+# agent-guard hook launcher, interface v1 (frozen).
+#
+#   sh <root>/hooks/launch.sh <host> <hook-subcommand> <host-selected-root>
+#
+# Every plugin hook manifest command delegates here. That command may run a
+# launcher from an older or newer sibling version directory, so this
+# interface never changes: exactly three arguments, <host> is claude or codex,
+# <hook-subcommand> matches hook-[a-z-]*. Anything else gets the
+# infrastructure-failure policy below and nothing is executed.
+#
+# Invariants (the manifest resolver's, moved here unchanged):
+# - A complete host-selected root is authoritative: its bin/agent-guard is
+#   executable, its three policy files are readable, and the VERSION embedded
+#   in the binary equals the directory name when that name is semver. The
+#   binary checks its own bin/lib and reports a file it cannot use in the
+#   host's response, which this launcher cannot shape.
+# - Only when that root no longer exists (a plugin update deleted it
+#   mid-session) is `current` used, if it names a complete semver version,
+#   else the highest complete semver sibling. Such a root is complete only
+#   when every file of bin/lib that its binary names on the line after
+#   VERSION (AG_LIB_FILES) is a readable regular file in a plain bin/lib
+#   directory whose last line sets AG_LIB_VERSION to the binary's VERSION.
+# - A root that exists but is incomplete is never replaced by a sibling: an
+#   interrupted update can leave a higher directory holding only the binary.
+# - The hooks whose event carries text to or from the agent (hook-pre-tool,
+#   hook-user-prompt, hook-post-tool, hook-post-tool-failure) block when the
+#   check cannot run and AGENT_GUARD_INFRA_FAILURE_MODE is unset; the other
+#   hooks continue. open and closed apply to every hook, and any other value
+#   is read as unset.
+# - With no binary, a block exits 2 with the reason every time; continuing
+#   warns once per host, session and mode and exits 0. The session comes from
+#   AGENT_GUARD_SESSION_ID, else the payload's session_id (jq, or a
+#   compact-JSON parse without jq), else the parent PID. A marker that cannot
+#   be written still warns. The output of a tool that already ran cannot be
+#   withheld here: only the binary knows the shape each tool's output takes.
+# - The binary runs with AGENT_GUARD_HOOK_HOST pinned and stdin untouched. For
+#   a hook that continues it replaces this shell (exec). For a hook that
+#   blocks, this shell stays as its parent: 0 and 2 pass through, any other
+#   status is a check that did not finish and becomes exit 2 with the reason,
+#   and a TERM, INT or HUP sent to this shell is passed on to the binary.
+#
+# The whole body is one brace group, so the shell parses the entire file
+# before running any of it: a truncated or half-replaced launcher fails as a
+# syntax error instead of running a prefix of the policy.
+{
+# AGENT_GUARD_HOOK_TIMING=on appends one tab-separated record to
+# hook-timing.log in the agent-guard state directory for each call of a hook
+# that blocks when its check cannot run (this shell stays to see it end); a
+# hook handed over with exec is not timed. The record is format 2: end time
+# in Unix seconds, host, hook subcommand, the path that ran (shell, native, or
+# none when no binary ran), the exit status the host sees, wall milliseconds
+# from the policy decision below, and the tool name. Format 1 had no tool
+# name. This shell reads the input only for the native core
+# (AGENT_GUARD_NATIVE_HOOKS=on), so the tool is named only for a call offered
+# to that core, and is - for every other call.
+# Nothing else from the payload, and nothing from the command line or the
+# plugin root, is written.
+# The file rotates to hook-timing.log.1 at 1 MiB. A background writer appends
+# the record, so the exit never waits for it; writing is best effort and never
+# changes the exit status. Any other value turns it off.
+now_ms() {
+  n=$(date +%s%N 2>/dev/null) || n=
+  case "$n" in
+    ""|*[!0-9]*) ;;
+    *) [ "${#n}" -lt 16 ] || { printf '%s\n' "${n%??????}"; return 0; } ;;
+  esac
+  perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000' 2>/dev/null
+}
+timing=0
+t0=
+ti=
+case "${AGENT_GUARD_HOOK_TIMING:-}" in
+  on) timing=1 ;;
+esac
+# timing_log PATH STATUS. The directory checks are the ones the CLI applies to
+# its caches: absolute, no control character, reached without a symlink, and
+# a 0700 directory the current user owns.
+timing_log() {
+  [ "$timing" -eq 1 ] || return 0
+  # Nothing here runs a command: a slow clock or a stalled state directory
+  # cannot hold up a verdict already made. The writer takes the end sample as
+  # its first step, so the duration includes its own start (about a fork).
+  timing_write "$1" "$2" </dev/null >/dev/null 2>&1 &
+}
+timing_write() {
+  t1=$(now_ms)
+  tp=$1
+  ts=$2
+  tt=
+  [ -z "$ti" ] || tt=$(timing_tool)
+  [ -n "$tt" ] || tt=-
+  # Both samples come from the real-time clock (sh has no monotonic one); a
+  # clock stepped back during the call leaves the duration unknown.
+  tw=-
+  case "$t0:$t1" in
+    :*|*:|*[!0-9:]*) ;;
+    *) [ "$t1" -lt "$t0" ] || tw=$((t1 - t0)) ;;
+  esac
+  case "$t1" in
+    ""|*[!0-9]*) te=$(date +%s 2>/dev/null) ;;
+    *) te=${t1%???} ;;
+  esac
+  case "$te" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  # The CLI's plain_absolute_path, before anything is created: absolute, no
+  # control character, no empty, . or .. component, and no symlink on the way.
+  tg=${XDG_STATE_HOME:-${HOME:-}/.local/state}/agent-guard
+  case "$tg" in
+    /*) ;;
+    *) return 0 ;;
+  esac
+  case "$tg" in *[[:cntrl:]]*) return 0 ;; esac
+  ta=
+  tr=${tg#/}
+  while [ -n "$tr" ]; do
+    tc=${tr%%/*}
+    case "$tc" in ''|.|..) return 0 ;; esac
+    ta=$ta/$tc
+    [ ! -L "$ta" ] || return 0
+    case "$tr" in
+      */*) tr=${tr#*/} ;;
+      *) tr= ;;
+    esac
+  done
+  [ -d "$tg" ] || (umask 077; mkdir -p "$tg") 2>/dev/null || return 0
+  # Check and write from inside the directory, so the writes stay in the
+  # directory that passed the checks even if an ancestor is renamed after.
+  (
+    cd -P "$tg" 2>/dev/null || exit 0
+    # test -O is in dash, bash, ksh and busybox; a shell without it writes
+    # nothing.
+    # shellcheck disable=SC3067
+    [ "$(pwd -P)" = "$tg" ] && [ -O . ] || exit 0
+    timing_ls . || exit 0
+    case "$tm" in
+      drwx------|drwx------[@.]) ;;
+      *) exit 0 ;;
+    esac
+    # One writer at a time: the lock covers the file checks, the rotation and
+    # the append. A writer waits about three seconds for it, then drops its
+    # record. A lock older than a minute was left by a killed writer.
+    tn=0
+    until mkdir hook-timing.lock 2>/dev/null; do
+      tn=$((tn + 1))
+      if [ "$tn" -ge 60 ]; then
+        # Breaking takes a second lock and looks at the age again inside it,
+        # so two writers that both saw a stale lock cannot remove a new one.
+        # A breaker killed while it held the second lock left it behind.
+        if [ -n "$(find hook-timing.break -prune -mmin +1 2>/dev/null)" ]; then
+          rmdir hook-timing.break
+        fi
+        mkdir hook-timing.break 2>/dev/null || exit 0
+        if [ -n "$(find hook-timing.lock -prune -mmin +1 2>/dev/null)" ]; then
+          rmdir hook-timing.lock
+        fi
+        rmdir hook-timing.break
+        mkdir hook-timing.lock 2>/dev/null && break
+        exit 0
+      fi
+      sleep 0.05 || sleep 1
+    done
+    trap 'rmdir hook-timing.lock' EXIT
+    umask 077
+    timing_ready || exit 0
+    # At 1 MiB the file moves to .1, which is replaced only when it is a
+    # regular file. A file that cannot move (a directory or an immutable .1)
+    # stops taking records at 2 MiB.
+    if [ "$tz" -ge 1048576 ] && { [ ! -e hook-timing.log.1 ] || [ -f hook-timing.log.1 ]; }; then
+      if mv -f hook-timing.log hook-timing.log.1; then
+        timing_ready || exit 0
+      fi
+    fi
+    [ "$tz" -lt 2097152 ] || exit 0
+    printf '2\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$te" "$host" "$sub" "$tp" "$ts" "$tw" "$tt" >>hook-timing.log
+  ) 2>/dev/null || :
+}
+# timing_tool: prints the tool the saved input names, which native_run left
+# open on fd 6: the first "tool_name" in its first 4096 bytes, when the whole
+# value is there and is a plain name of at most 64 bytes, as in the compact
+# JSON the host writes. Prints nothing otherwise. The writer calls it in a
+# command substitution, so the locale is set there alone.
+timing_tool() {
+  LC_ALL=C
+  export LC_ALL
+  th=$(dd bs=4096 count=1 <&6 2>/dev/null) || return 0
+  case "$th" in
+    *\"tool_name\":\"*\"*) ;;
+    *) return 0 ;;
+  esac
+  th=${th#*\"tool_name\":\"}
+  th=${th%%\"*}
+  case "$th" in
+    ""|*[!A-Za-z0-9_.-]*) return 0 ;;
+  esac
+  [ "${#th}" -gt 64 ] || printf %s "$th"
+}
+# timing_ready (inside the state directory, under the lock): hook-timing.log
+# is a private file; sets tz to its size. A missing one is created with an
+# explicit 0600, since a default ACL on the directory can widen a new file past
+# the umask (chmod also closes the ACL mask).
+timing_ready() {
+  if [ ! -e hook-timing.log ] && [ ! -L hook-timing.log ]; then
+    (set -C; : >hook-timing.log) || return 1
+    chmod 600 hook-timing.log || return 1
+  fi
+  timing_file_ok hook-timing.log
+}
+# timing_file_ok FILE: a regular 0600 file with one link that the current
+# user owns; sets tz to its size in bytes (wc, since GNU ls scales its size
+# column by LS_BLOCK_SIZE).
+timing_file_ok() {
+  timing_ls "$1" || return 1
+  case "$tm:$tn" in
+    -rw-------:1|-rw-------[@.]:1) ;;
+    *) return 1 ;;
+  esac
+  # shellcheck disable=SC3067
+  [ -O "$1" ] || return 1
+  # shellcheck disable=SC2046 # BSD wc pads the count with blanks
+  set -- $(wc -c <"$1" 2>/dev/null)
+  case "${1:-}" in
+    ""|*[!0-9]*) return 1 ;;
+  esac
+  tz=$1
+}
+# timing_ls PATH: sets tm (mode) and tn (links), and fails on an ACL, which
+# can open a private mode to others. BSD ls -e lists ACL entries on extra
+# lines (and shows @ over +); GNU and busybox ls have no -e, and GNU marks an
+# ACL with +, which no accepted mode has.
+timing_ls() {
+  tv=$(ls -lnde "$1" 2>/dev/null) || tv=$(ls -lnd "$1" 2>/dev/null) || return 1
+  case "$tv" in
+    *"
+"*) return 1 ;;
+  esac
+  # shellcheck disable=SC2086 # split the line into its fields
+  set -- $tv
+  tm=${1:-}
+  tn=${2:-}
+}
+host=${1-}
+sub=${2-}
+r=${3-}
+args_ok=1
+[ "$#" -eq 3 ] || args_ok=0
+root_var=
+case "$host" in
+  claude) root_var=CLAUDE_PLUGIN_ROOT ;;
+  codex) root_var=PLUGIN_ROOT ;;
+  *) args_ok=0 ;;
+esac
+case "$sub" in
+  hook-*)
+    case "${sub#hook-}" in
+      *[!abcdefghijklmnopqrstuvwxyz-]*) args_ok=0 ;;
+    esac
+    ;;
+  *) args_ok=0 ;;
+esac
+
+# Text crosses the agent boundary in these events, so they block unless the
+# mode says open. An unrecognised mode is read as unset.
+text=0
+case "$sub" in
+  hook-pre-tool|hook-user-prompt|hook-post-tool|hook-post-tool-failure) text=$args_ok ;;
+esac
+case "${AGENT_GUARD_INFRA_FAILURE_MODE:-}" in
+  open|closed)
+    mode=$AGENT_GUARD_INFRA_FAILURE_MODE
+    because="AGENT_GUARD_INFRA_FAILURE_MODE=$mode"
+    ;;
+  *)
+    if [ "$text" -eq 1 ]; then
+      mode=closed
+      because='the secret scan did not run (the default when AGENT_GUARD_INFRA_FAILURE_MODE is unset)'
+    else
+      mode=open
+      because='AGENT_GUARD_INFRA_FAILURE_MODE=open'
+    fi
+    ;;
+esac
+unchecked=
+case "$mode" in
+  closed)
+    action=blocking
+    case "$sub" in
+      hook-post-tool|hook-post-tool-failure)
+        unchecked='; the tool output was not checked and could not be withheld' ;;
+    esac
+    ;;
+  *) action=continuing ;;
+esac
+# Only a call this shell stays to see end is timed: a hook that blocks when
+# its check cannot run. Every other call reads no clock and runs as without
+# timing.
+if [ "$timing" -eq 1 ] && [ "$mode" = closed ] && [ "$text" -eq 1 ]; then
+  t0=$(now_ms)
+else
+  timing=0
+fi
+
+semver() {
+  case ${1:-} in ""|*[!0-9.]*) return 1 ;; esac
+  o=$IFS
+  IFS=.
+  # shellcheck disable=SC2086 # split on IFS=. into major, minor, patch
+  set -- $1
+  IFS=$o
+  [ "$#" -eq 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ]
+}
+
+root_ok() {
+  q=$1
+  e=${2:-}
+  z="$q/bin/agent-guard"
+  [ -x "$z" ] && [ -r "$q/config/gitleaks.toml" ] \
+    && [ -r "$q/config/deny-read-paths.txt" ] \
+    && [ -r "$q/config/deny-bash-patterns.txt" ] || return 1
+  u=
+  f=
+  while IFS= read -r l; do
+    case "$l" in VERSION=*) u=${l#VERSION=}; IFS= read -r f || f=; break ;; esac
+  done <"$z"
+  [ -n "$u" ] && { [ -z "$e" ] || [ "$u" = "$e" ]; } || return 1
+  [ -n "${3:-}" ] || return 0
+  case "$f" in AG_LIB_FILES=*) ;; *) return 0 ;; esac
+  f=${f#AG_LIB_FILES=}
+  f=${f#\'}
+  f=${f%\'}
+  case "$f" in *[!a-z0-9.\ -]*) return 1 ;; esac
+  [ -d "$q/bin/lib" ] && [ ! -L "$q/bin/lib" ] || return 1
+  set --
+  for n in $f; do
+    [ -f "$q/bin/lib/$n" ] && [ ! -L "$q/bin/lib/$n" ] && [ -r "$q/bin/lib/$n" ] && [ -s "$q/bin/lib/$n" ] || return 1
+    set -- "$@" "$q/bin/lib/$n"
+  done
+  [ "$#" -gt 0 ] || return 0
+  # Each file's last line names this release, as the CLI requires.
+  awk -v w="AG_LIB_VERSION=$u" 'FNR == 1 && NR > 1 && p != w { b = 1; exit } { p = $0 } END { exit b || p != w }' "$@" </dev/null
+}
+
+# Policy packs (#744) are read only by the binary. With one installed, or a
+# policy directory that cannot be listed, a PreToolUse call that no binary can
+# check blocks even under the open policy, and the native core is not offered
+# the call. These two directories and this function are the binary's own, line
+# for line (tests/policy-packs.sh compares them), and run shell tests only.
+AG_POLICY_ORG_DIR_DARWIN='/Library/Application Support/agent-guard/policies'
+AG_POLICY_ORG_DIR=/etc/agent-guard/policies
+policy_packs_present() {
+  for ag_pp_dir in "$AG_POLICY_ORG_DIR_DARWIN" "$AG_POLICY_ORG_DIR" \
+      ${HOME:+"$HOME/.config/agent-guard/policies"}; do
+    if [ -e "$ag_pp_dir" ] || [ -L "$ag_pp_dir" ]; then
+      { [ -d "$ag_pp_dir" ] && [ -r "$ag_pp_dir" ] && [ -x "$ag_pp_dir" ]; } || return 0
+      for ag_pp_file in "$ag_pp_dir"/*.json; do
+        if [ -e "$ag_pp_file" ] || [ -L "$ag_pp_file" ]; then return 0; fi
+      done
+    else
+      # The nearest directory above that exists must be searchable, or it
+      # hides whether the policy directory is there.
+      ag_pp_up=${ag_pp_dir%/*}
+      while [ -n "$ag_pp_up" ]; do
+        if [ -d "$ag_pp_up" ]; then
+          [ -x "$ag_pp_up" ] || return 0
+          break
+        fi
+        # A relative path ends at its first name, which %/* would keep.
+        case $ag_pp_up in */*) ag_pp_up=${ag_pp_up%/*} ;; *) break ;; esac
+      done
+    fi
+  done
+  return 1
+}
+
+x=
+if [ "$args_ok" -eq 1 ] && [ -n "$r" ]; then
+  b=${r%/*}
+  v=${r##*/}
+  semver "$v" || v=
+  if root_ok "$r" "$v"; then
+    x="$r/bin/agent-guard"
+  elif [ ! -e "$r" ]; then
+    c="$b/current"
+    t=
+    [ -L "$c" ] && t=$(readlink "$c" 2>/dev/null) || :
+    if semver "$t" && root_ok "$c" "$t" lib; then
+      x="$c/bin/agent-guard"
+    else
+      x=$(for z in "$b"/*/bin/agent-guard; do
+        [ -x "$z" ] || continue
+        q=${z%/bin/agent-guard}
+        v=${q##*/}
+        semver "$v" || continue
+        root_ok "$q" "$v" lib || continue
+        printf '%s\t%s\n' "$v" "$z"
+      done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | cut -f 2-)
+    fi
+  fi
+fi
+
+if [ ! -x "$x" ]; then
+  p=
+  while IFS= read -r line || [ -n "$line" ]; do p=$p$line; done
+  if [ "$args_ok" -ne 1 ]; then
+    # No trustworthy host to key a marker on: say why on every call.
+    echo "agent-guard: hook launcher was called with an unsupported host or hook subcommand; $action because $because" >&2
+    [ "$mode" = closed ] && { timing_log none 2; exit 2; }
+    timing_log none 0
+    exit 0
+  fi
+  if [ "$mode" = open ] && [ "$sub" = hook-pre-tool ] && policy_packs_present; then
+    echo "agent-guard: $root_var env not set, selected root was incomplete, or no installed binary was found; blocking because a policy pack is installed; reinstall or update the agent-guard plugin, then restart the host" >&2
+    exit 2
+  fi
+  # Same default as the CLI's warning_root: sh has no UID variable.
+  d=${AGENT_GUARD_WARNING_DIR:-${TMPDIR:-/tmp}/agent-guard-warnings-$(id -u 2>/dev/null || echo user)}
+  i=${AGENT_GUARD_SESSION_ID:-}
+  if [ -z "$i" ] && command -v jq >/dev/null 2>&1; then
+    i=$(printf %s "$p" | jq -r ".session_id // empty" 2>/dev/null)
+  fi
+  if [ -z "$i" ]; then
+    case "$p" in
+      *\"session_id\":\"*)
+        i=${p#*\"session_id\":\"}
+        i=${i%%\"*}
+        case "$i" in ""|*[!A-Za-z0-9._:-]*) i= ;; esac
+        ;;
+    esac
+  fi
+  if [ -n "$i" ]; then
+    i=$(printf %s "$i" | cksum)
+  else
+    i=ppid-${PPID:-0}
+  fi
+  k="$d/manifest-$host-$i-$mode"
+  warn=1
+  # Nothing is executed after this point, so the private umask stays local.
+  umask 077
+  if [ "$mode" = open ] && mkdir -p "$d" 2>/dev/null; then
+    # Only an existing marker proves this session already warned.
+    (set -C; : >"$k") 2>/dev/null || { [ -e "$k" ] && warn=0; }
+  fi
+  [ "$warn" -eq 0 ] || echo "agent-guard: $root_var env not set, selected root was incomplete, or no installed binary was found$unchecked; $action because $because; reinstall or update the agent-guard plugin, then restart the host" >&2
+  [ "$mode" = closed ] && { timing_log none 2; exit 2; }
+  timing_log none 0
+  exit 0
+fi
+
+AGENT_GUARD_HOOK_HOST=$host
+export AGENT_GUARD_HOOK_HOST
+# A hook handed over with exec is not timed, so timing never changes how a
+# hook ends.
+# With a policy pack installed, an open PreToolUse call is watched too: a
+# binary that does not start or ends without an answer must not let it pass.
+if [ "$mode" = open ] && [ "$sub" = hook-pre-tool ] && policy_packs_present; then
+  because='a policy pack is installed'
+else
+  [ "$mode" = closed ] && [ "$text" -eq 1 ] || exec "$x" "$sub"
+fi
+
+# This shell stays to see how the binary ends. A background command reads
+# /dev/null unless its input is another descriptor, hence 3.
+got=
+child=
+trap 'got=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null' TERM INT HUP
+exec 3<&0
+# AGENT_GUARD_NATIVE_HOOKS=on (experimental) first offers the call to the
+# native core packaged beside the binary, when its shipped checksum matches.
+# The core answers only an allow it can prove the binary would give; for
+# anything else it exits 3 without output or state change, and the binary
+# runs as usual. The input is saved once in a private run directory (mktemp
+# -d, mode 700, a 600 file created with noclobber), opened twice, and removed
+# before the core starts, so the binary reads its own unread copy; a leftover
+# is removed by the CLI's run-directory reaping, and one that cannot be
+# removed at once is reported and the binary answers. Input that cannot be saved
+# before any of it is read leaves the call to the binary; a save that fails
+# partway blocks, since the input is gone. A core that crashes, or has not
+# ended within 3 seconds, is stopped and the binary runs. Any other value
+# runs no extra command.
+native_run() {
+  # Only a macOS arm64 release packages a core; one that cannot start on
+  # this machine is a failed core, and the binary runs.
+  nr=${x%/bin/agent-guard}
+  nb="$nr/libexec/agent-guard-hook"
+  [ -f "$nb" ] && [ ! -L "$nb" ] && [ -x "$nb" ] \
+    && [ -f "$nb.sha256" ] && [ ! -L "$nb.sha256" ] || return 0
+  ne=
+  IFS= read -r ne <"$nb.sha256" || return 0
+  na=$(cd "$nr/libexec" 2>/dev/null && { sha256sum agent-guard-hook || shasum -a 256 agent-guard-hook; } 2>/dev/null) || return 0
+  [ -n "$ne" ] && [ "$na" = "$ne" ] || return 0
+  # The binary reads its input without cat; without one, stdin stays unread.
+  command -v cat >/dev/null 2>&1 || return 0
+  nd=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/agent-guard-run.$$.XXXXXX" 2>/dev/null) || return 0
+  case "$nd" in
+    /*) [ -d "$nd" ] && [ ! -L "$nd" ] || return 0 ;;
+    *) rmdir "$nd" 2>/dev/null; return 0 ;;
+  esac
+  # A file that cannot be created leaves stdin unread for the binary; once cat
+  # has read from it, only the saved copy can replay it, so a failure blocks.
+  # In the background, as child, so a stop before the host closes stdin ends
+  # the copy instead of waiting for it.
+  (umask 077; set -C; { command : >"$nd/input"; } 2>/dev/null || exit 125; exec cat >>"$nd/input") <&3 2>/dev/null &
+  child=$!
+  [ -z "$got" ] || kill -TERM "$child" 2>/dev/null
+  wait "$child" 2>/dev/null
+  ns=$?
+  [ -z "$got" ] || { wait "$child" 2>/dev/null; ns=143; }
+  child=
+  if [ -n "$got" ]; then
+    rm -f "$nd/input" 2>/dev/null
+    rmdir "$nd" 2>/dev/null
+    [ ! -e "$nd/input" ] || echo "agent-guard: the hook input saved for the native check could not be removed from $nd; delete that directory, and unset AGENT_GUARD_NATIVE_HOOKS if this repeats" >&2
+    echo "agent-guard: the hook was stopped before it finished its check$unchecked; blocking because $because" >&2
+    timing_log native 2
+    exit 2
+  fi
+  if [ "$ns" -eq 125 ]; then
+    rm -f "$nd/input" 2>/dev/null
+    rmdir "$nd" 2>/dev/null
+    return 0
+  fi
+  if [ "$ns" -ne 0 ] || [ ! -f "$nd/input" ] || [ -L "$nd/input" ] \
+      || ! { command exec 4<"$nd/input" 5<"$nd/input"; } 2>/dev/null; then
+    rm -f "$nd/input" 2>/dev/null
+    rmdir "$nd" 2>/dev/null
+    [ ! -e "$nd/input" ] || echo "agent-guard: the hook input saved for the native check could not be removed from $nd; delete that directory, and unset AGENT_GUARD_NATIVE_HOOKS if this repeats" >&2
+    echo "agent-guard: the hook input could not be saved for the native check$unchecked; blocking because $because; retry the call, or unset AGENT_GUARD_NATIVE_HOOKS if it keeps failing" >&2
+    timing_log native 2
+    exit 2
+  fi
+  # A third reader, for the timing writer alone: every command this shell
+  # starts closes it.
+  if [ "$timing" -eq 1 ] && { command exec 6<"$nd/input"; } 2>/dev/null; then ti=1; fi
+  rm -f -d "$nd/input" "$nd" 2>/dev/null
+  if [ -e "$nd/input" ] || [ -L "$nd/input" ]; then
+    # The input stays on disk: no native answer, and the user is told.
+    exec 4<&- 3<&5 5<&-
+    echo "agent-guard: the hook input saved for the native check could not be removed from $nd; delete that directory, and unset AGENT_GUARD_NATIVE_HOOKS if this repeats" >&2
+    return 0
+  fi
+  "$nb" "$nr" "$host" "$sub" <&4 3<&- 4<&- 5<&- 6<&- &
+  child=$!
+  # KILL: a core that inherited an ignored TERM still stops at the deadline.
+  (sleep 3 && kill -KILL "$child") >/dev/null 2>&1 </dev/null 3<&- 4<&- 5<&- 6<&- &
+  nw=$!
+  [ -z "$got" ] || kill -KILL "$child" 2>/dev/null
+  # The shell's report of a core that died by a signal is not for the host.
+  wait "$child" 2>/dev/null
+  s=$?
+  [ -z "$got" ] || { wait "$child" 2>/dev/null; s=143; }
+  kill "$nw" 2>/dev/null
+  child=
+  exec 4<&-
+  if [ -n "$got" ]; then
+    exec 5<&-
+    echo "agent-guard: the hook was stopped before it finished its check$unchecked; blocking because $because" >&2
+    timing_log native 2
+    exit 2
+  fi
+  case "$s" in 0|2) timing_log native "$s"; exit "$s" ;; esac
+  exec 3<&5 5<&-
+}
+case "${AGENT_GUARD_NATIVE_HOOKS:-}:$host:$sub" in
+  on:claude:hook-pre-tool) policy_packs_present || native_run ;;
+esac
+"$x" "$sub" <&3 3<&- 6<&- &
+child=$!
+exec 3<&-
+[ -z "$got" ] || kill -TERM "$child" 2>/dev/null
+wait "$child"
+s=$?
+# A trapped signal ends that wait early; this one collects the binary.
+[ -z "$got" ] || { wait "$child" 2>/dev/null; s=143; }
+case "$s" in 0|2) timing_log shell "$s"; exit "$s" ;; esac
+echo "agent-guard: the hook ended with status $s before it finished its check$unchecked; blocking because $because; retry the call, and reinstall or update the agent-guard plugin if it keeps failing" >&2
+timing_log shell 2
+exit 2
+}
