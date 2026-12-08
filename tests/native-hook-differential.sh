@@ -1,0 +1,98 @@
+#!/bin/sh
+# native-hook-differential.sh DEVTOOLS SCANNER JQ OUT: with a built native hook
+# core in plugins/agent-guard/libexec, a hook call through the launcher with
+# AGENT_GUARD_NATIVE_HOOKS=on ends as the CLI alone ends it, over the generated
+# corpora, and the core answers only a Read, Write, Edit, prompt or tool
+# output the CLI allows.
+# DEVTOOLS is agent-guard-devtools, SCANNER the pinned gitleaks and JQ the
+# reference jq, all absolute; results go to the existing directory OUT.
+# native-redaction.yml and release-candidate.yml run it. macOS arm64 only.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+devtools=${1:?agent-guard-devtools required}
+scanner=${2:?gitleaks required}
+jq=${3:?jq required}
+out=${4:?output directory required}
+cd "$ROOT"
+# The corpora are generated; a stale fixture fails here.
+python3 -I native/hook-core/corpus.py tests/fixtures/cli-differential.json \
+  "$out/native-hook-corpus.json" plugins/agent-guard/config/deny-read-paths.txt \
+  "$out/native-hook-control-corpus.json" "$out/native-hook-policy-pack-corpus.json"
+cmp "$out/native-hook-corpus.json" tests/fixtures/native-hook-differential.json
+cmp "$out/native-hook-control-corpus.json" tests/fixtures/native-hook-helper-control.json
+cmp "$out/native-hook-policy-pack-corpus.json" tests/fixtures/native-hook-policy-pack.json
+# A case installs a helper stand-in as setup --install-gitleaks-helper installs
+# the warm helper, so both sides run a copy of the plugin that also pins the
+# checksums such an install records.
+cp -R plugins/agent-guard "$out/plugin"
+cat tests/fixtures/native-hook-helper-pins.sha256 >>"$out/plugin/config/gitleaks-helper.sha256"
+"$devtools" cli-differential \
+  --baseline "$out/plugin/bin/agent-guard" --candidate "$out/plugin/bin/agent-guard" \
+  --scanner "$scanner" --entry manifest --candidate-native \
+  --native-allow Read --native-allow Write --native-allow Edit --native-allow UserPromptSubmit \
+  --native-allow PostToolUse:Read --native-allow PostToolUse:Grep --native-allow PostToolUse:Glob \
+  --native-allow PostToolUse:WebFetch --native-allow PostToolUse:Agent \
+  --native-allow PostToolUse:Bash --native-allow PostToolUse:Write --native-allow PostToolUse:Edit \
+  --native-allow PostToolUse:MultiEdit --native-allow PostToolUse:NotebookEdit \
+  --native-allow PostToolUse:mcp__notes__read --native-allow PostToolUse:mcp__notes__write \
+  --corpus tests/fixtures/native-hook-differential.json --out "$out/native-hook-differential.json"
+# The control: a helper stand-in that records its calls outside the
+# helper allowlist must make the comparison fail, on that case alone.
+if "$devtools" cli-differential \
+  --baseline "$out/plugin/bin/agent-guard" --candidate "$out/plugin/bin/agent-guard" \
+  --scanner "$scanner" --entry manifest --candidate-native \
+  --corpus tests/fixtures/native-hook-helper-control.json --out "$out/native-hook-helper-control.json"; then
+  echo '::error::the helper control found no difference: helper state outside the allowlist is no longer compared'
+  exit 1
+fi
+# It fails for the reason it exists: the core started the helper, deferred,
+# and the same answer reached the host, so only the helper's record
+# mark differs, one file on each side; the rest of the state, the core's
+# call to the helper (the same as the CLI's) and every earlier step match.
+"$jq" -e '.complete == true and .different_cases == ["helper-unlisted-finding"]
+  and (.cases[0].steps | .[:-1] | all(.equal)) and (.cases[0].steps[-1] | .native[1] == ["helper", "defer scan-finding"] and .status[0] == .status[1]
+    and .stdout.equal and .stderr.equal and (.state.equal | not) and .state.helper_excused
+    and .state.differing == {"baseline": {"state-file": 1}, "candidate": {"state-file": 1}, "in_helper_directory": true}
+    and .calls.equal)' \
+  "$out/native-hook-helper-control.json"
+# The control for a step's native line: only the core's own time (defer late)
+# may stand in for allow. The first call in an empty state directory is one
+# the core leaves to the CLI for another reason, so marking it allow must
+# fail the comparison as unexpected and not count it late; the second call,
+# which the core answers, keeps that the only reason it fails.
+read_step='{"args": ["hook-pre-tool"], "native": "allow", "input": {"hook_event_name": "PreToolUse", "session_id": "parity", "cwd": "{{REPO}}", "tool_name": "Read", "tool_input": {"file_path": "{{REPO}}/README.md"}}}'
+printf '[{"name": "cold-read-marked-allow", "steps": [%s, %s]}]\n' "$read_step" "$read_step" \
+  >"$out/native-hook-native-line-control-corpus.json"
+if "$devtools" cli-differential \
+  --baseline "$out/plugin/bin/agent-guard" --candidate "$out/plugin/bin/agent-guard" \
+  --scanner "$scanner" --entry manifest --candidate-native --native-allow Read \
+  --corpus "$out/native-hook-native-line-control-corpus.json" --out "$out/native-hook-native-line-control.json" \
+  2>"$out/native-hook-native-line-control.err"; then
+  echo '::error::the native line control passed: a call the core left to the CLI for another reason than its time no longer fails a step marked allow'
+  exit 1
+fi
+grep -qF 'the native core traced another line than a step marks native' "$out/native-hook-native-line-control.err"
+"$jq" -e '.complete == true and .differences == 0 and .native.allow == 1 and .native.defer == {"state-missing": 1}
+  and .native_expected == {"steps": 2, "unexpected": 1} and .native_late == {"steps": 0, "cases": []}
+  and .native_slow == {"steps": 0, "cases": []}' \
+  "$out/native-hook-native-line-control.json"
+# Policy packs: through a copy of the plugin whose launcher offers the
+# core every call, the core itself must leave each call to the CLI
+# while a pack may be installed, and a prompt beside a settings file
+# (the launcher's own checks are the other defense).
+cp -R plugins/agent-guard "$out/pack-plugin"
+sed -e 's/^  on:claude:hook-pre-tool) policy_packs_present || settings_file_present || native_run ;;$/  on:claude:hook-pre-tool) native_run ;;/' \
+  -e 's/^  on:claude:hook-user-prompt|on:codex:hook-user-prompt|on:claude:hook-post-tool) settings_file_present || native_run ;;$/  on:claude:hook-user-prompt|on:codex:hook-user-prompt|on:claude:hook-post-tool) native_run ;;/' \
+  plugins/agent-guard/hooks/launch.sh >"$out/pack-plugin/hooks/launch.sh"
+if [ "$(grep -c ') native_run ;;$' "$out/pack-plugin/hooks/launch.sh")" -ne 2 ]; then
+  echo '::error::the launcher no longer has the pack and settings checks this step removes'
+  exit 1
+fi
+"$devtools" cli-differential \
+  --baseline plugins/agent-guard/bin/agent-guard --candidate "$out/pack-plugin/bin/agent-guard" \
+  --scanner "$scanner" --entry manifest --candidate-native \
+  --native-allow Read --native-allow Write --native-allow Edit --native-allow UserPromptSubmit \
+  --native-allow PostToolUse:Read --native-allow PostToolUse:Bash --native-allow PostToolUse:Write \
+  --corpus tests/fixtures/native-hook-policy-pack.json --out "$out/native-hook-policy-pack.json"
+sh tests/native-hook-pin.sh "$ROOT/plugins/agent-guard"
+sh tests/native-hook-prune.sh "$ROOT/plugins/agent-guard"
