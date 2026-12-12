@@ -1,0 +1,22 @@
+{
+  "name": "agent-guard",
+  "interface": {
+    "displayName": "Agent Guard"
+  },
+  "plugins": [
+    {
+      "name": "agent-guard",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/JeongJaeSoon/agent-guard.git",
+        "path": "./plugins/agent-guard",
+        "ref": "v3.20.1"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
