@@ -1,0 +1,22 @@
+{
+  "extraKnownMarketplaces": {
+    "agent-guard": {
+      "source": {
+        "source": "github",
+        "repo": "94soon/agent-guard",
+        "ref": "v3.23.0"
+      },
+      "autoUpdate": false
+    }
+  },
+  "enabledPlugins": {
+    "agent-guard@agent-guard": true
+  },
+  "strictKnownMarketplaces": [
+    {
+      "source": "github",
+      "repo": "94soon/agent-guard",
+      "ref": "v3.23.0"
+    }
+  ]
+}

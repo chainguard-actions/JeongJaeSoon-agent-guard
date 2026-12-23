@@ -1,0 +1,12 @@
+0f1f3c05d30134950f4d7074f33b8b821c8b9916d8987eed5ee364df60ad6396  plugins/agent-guard/bin/agent-guard
+82949687795a6161d24a689720ca6d3f90b09cbcc88df91a883d9c5bfaae13c3  plugins/agent-guard/bin/lib/bash-paths.sh
+434752f966f442d82fc5e2943feab56cb6204265211119aa3d98f0f464f3f3d5  plugins/agent-guard/bin/lib/data-doctor-settings.sh
+6d1b1168a6c09467b326ab0fd848eab5153d4c926f80e4b27997545633b67ff8  plugins/agent-guard/bin/lib/data-inert-commands.sh
+6f2aae412310689fad088d627884b045c1df5b1a021108bbbe10efa0fa76dbb2  plugins/agent-guard/bin/lib/data-lockfiles.sh
+71242f0e5ed67c026c8ec3bf90b9725034e7d44a0f5868f09bb5552f361f79a8  plugins/agent-guard/bin/lib/data-shell-names.sh
+8797fa2aa030b8720026378530ef5e65123e7e42fb6331ab7f0230f513031d5f  plugins/agent-guard/bin/lib/git-gate.sh
+284afb5d3e4159d6dbe3769754fbd15eb4bcca7cb204183c8dffc062cd08758a  plugins/agent-guard/bin/lib/gitleaks.sh
+e67c5ed13b8664ee5a867893845e4e1d6ad10909f653a164a10d6fba7c2213c9  plugins/agent-guard/bin/lib/masking.sh
+8ebb7db9ebeb7e3fbb138fa5d4772dc89938c9696edaa8bdd3042e1037bdfc90  plugins/agent-guard/bin/lib/prompt.sh
+47b979f72a717efe12acdb09498c9d8a54f4893a4a64674ff98b59f0772e3798  plugins/agent-guard/bin/lib/setup.sh
+4b77b8607a6d4466d2c9a321d24840435745cd67930ce11bd34c104511cd6cb9  plugins/agent-guard/bin/lib/shell-words.sh
