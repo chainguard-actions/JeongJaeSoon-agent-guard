@@ -1,0 +1,441 @@
+use std::fs;
+use std::process::{Command, Stdio};
+
+use secret_filter_fake::{fake, seed};
+
+use super::*;
+use crate::lists::Lists;
+use crate::repository::tests::PATH;
+use crate::tests::Folder;
+
+/// A repository in the folder `r`, with a remote `up` in a folder of its own.
+struct Repo {
+    folder: Folder,
+    secret: String,
+}
+
+impl Repo {
+    fn new() -> Self {
+        let folder = Folder::new("gate");
+        for name in ["r/sub/a", "r/clean", "home/x"] {
+            folder.write(name);
+        }
+        let repo = Repo {
+            folder,
+            secret: fake("jwt", seed()).value().to_owned(),
+        };
+        repo.git(".", "init -q --bare up");
+        repo.git("r", "init -q -b main .");
+        repo.git("r", "add .");
+        repo.git("r", "commit -qm one");
+        repo.git("r", "remote add origin ../up");
+        repo.git("r", "push -qu origin main");
+        repo
+    }
+
+    fn git(&self, folder: &str, args: &str) {
+        let mut git = Command::new(crate::repository::program(PATH, "git").unwrap());
+        git.current_dir(self.folder.path().join(folder))
+            .args(args.split(' '))
+            .env("HOME", self.folder.path().join("home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null());
+        for role in ["AUTHOR", "COMMITTER"] {
+            git.env(format!("GIT_{role}_NAME"), "test");
+            git.env(format!("GIT_{role}_EMAIL"), "test@example.invalid");
+        }
+        assert!(git.status().unwrap().success(), "git {args}");
+    }
+
+    // Puts `text` into a file, with the secret for `SECRET`.
+    fn write(&self, name: &str, text: &str) {
+        let text = text.replace("SECRET", &self.secret);
+        fs::write(self.folder.path().join(name), text).unwrap();
+    }
+
+    fn check(&self, command: &str) -> Result<(), Stop> {
+        let home = self.folder.path().join("home");
+        let cwd = self.folder.path().join("r");
+        let world = World {
+            home: home.as_os_str().as_bytes(),
+            cwd: cwd.as_os_str().as_bytes(),
+            path: PATH,
+            is_set: &|_| false,
+        };
+        let lists = Lists::default();
+        let reading = Reading::new(command.as_bytes(), &world, &lists);
+        check(&reading, &Scanner::default())
+    }
+
+    fn stops_at(&self, command: &str, path: &str, line: usize) {
+        match self.check(command) {
+            Err(Stop::Secret(found)) => {
+                assert_eq!((&*found.path, found.line), (path, line), "{command}");
+            }
+            other => panic!("{command}: {other:?}"),
+        }
+    }
+
+    fn passes(&self, command: &str) {
+        assert_eq!(self.check(command), Ok(()), "{command}");
+    }
+}
+
+#[test]
+fn a_commit_is_judged_by_what_is_staged() {
+    let repo = Repo::new();
+    repo.passes("git commit -m x");
+    repo.write("r/sub/a", "one\ntwo\ntoken = SECRET\n");
+    // The change is not staged.
+    repo.passes("git commit -m x");
+    repo.git("r", "add sub/a");
+    let top = repo.folder.path().join("r");
+    let top = top.display();
+    for command in [
+        "git commit -m x",
+        "cd sub && git commit -m x",
+        "git -C sub commit",
+        &format!("cd / && git -C {top} commit -m x"),
+        &format!("cd / && git -C {top} -C sub -c a.b=c commit -m x"),
+        &format!("cd / && git -c a.b=c -C {top} commit -m x"),
+        &format!("cd / && git -C {top} commit --fixup HEAD"),
+        &format!("cd {top}/sub; git commit -m x"),
+        "env A=1 git commit",
+        "sh -c 'git commit -m x'",
+        "f() { cat; }; sudo git commit -m x",
+        "f() { cat; }; f; sh -c 'git commit -m x'",
+        "/usr/bin/git commit -m x",
+        "$GIT commit -m x",
+        "git $VERB",
+        "git commit -m \"$(cat <<'EOF'\nsay it\nEOF\n)\"",
+        "git add clean && git commit -m x && git push",
+        "true; git --no-pager commit --amend --no-edit",
+    ] {
+        repo.stops_at(command, "sub/a", 3);
+    }
+    for command in [
+        "git status",
+        "git add sub/a",
+        "git push",
+        "echo 'git commit -m x'",
+        "git log --grep commit",
+        "git stash push",
+        "ssh host 'git commit -m x'",
+        "git -C /nonexistent commit -m x",
+        "cd ../home && git add -A && git commit -m x && git push origin HEAD > out",
+    ] {
+        repo.passes(command);
+    }
+}
+
+#[test]
+fn a_commit_is_judged_by_what_the_command_stages() {
+    let repo = Repo::new();
+    repo.write("r/.gitignore", "ignored\n");
+    repo.git("r", "add .gitignore");
+    repo.write("r/clean", "SECRET\n");
+    repo.write("r/new", "\nSECRET\n");
+    repo.write("r/ignored", "SECRET\n");
+    for (command, path, line) in [
+        ("git commit -am x", "clean", 1),
+        ("git commit -m x clean", "clean", 1),
+        ("git commit -m x -- \"$FILE\"", "clean", 1),
+        ("git add clean && git commit -m x", "clean", 1),
+        ("git add -u; git commit -m x", "clean", 1),
+        ("git add new; git commit -m x", "new", 2),
+        ("git add ne*; git commit -m x", "new", 2),
+        ("cd sub && git add ../new && git commit -m x", "new", 2),
+        ("git add -f ignored; git commit -m x", "ignored", 1),
+        ("ls | xargs git add; git commit -m x", "clean", 1),
+        ("cd sub && git add -A && git commit -m x", "clean", 1),
+    ] {
+        repo.stops_at(command, path, line);
+    }
+    for command in [
+        "git add sub && git commit -m x",
+        "git add ignored; git commit -m x",
+        "cd sub && git add . && git commit -m x",
+        "git add clean",
+    ] {
+        repo.passes(command);
+    }
+}
+
+#[test]
+fn a_push_is_judged_by_every_commit_the_remote_does_not_have() {
+    let repo = Repo::new();
+    repo.passes("git push");
+    repo.write("r/clean", "a\nSECRET\n");
+    repo.git("r", "commit -qam two");
+    repo.write("r/clean", "a\n");
+    repo.git("r", "commit -qam three");
+    repo.git("r", "branch other");
+    repo.git("r", "reset -q --hard origin/main");
+    // The secret is in a commit of the other branch, and in no file.
+    for command in [
+        "git push origin other",
+        "git push origin other:main",
+        "git push --all",
+        "git push origin \"$BRANCH\"",
+        "git checkout other && git push",
+        "git switch other; git push -u origin HEAD",
+        "git push https://example.invalid/x other",
+        "git switch -q -c new other && git push",
+        "git merge -q other && git push",
+        "git rebase --onto main other && git push",
+        "git branch -f main other; git push origin main",
+        "git checkout \"$BRANCH\" && git push",
+        "git pull . other && git push",
+    ] {
+        repo.stops_at(command, "clean", 2);
+    }
+    for command in [
+        "git push",
+        "git push origin main",
+        "git push origin --delete other",
+        "git push origin :other",
+        "git push --tags",
+        // What these add comes from the remote, or is in the branch already.
+        "git fetch origin && git push",
+        "git pull --rebase origin main && git push",
+        "git checkout -b new && git push -u origin new",
+        "git switch -c new origin/main && git push",
+        "git merge main; git checkout -- clean; git push",
+    ] {
+        repo.passes(command);
+    }
+    // A name that is not there may be made before the push.
+    repo.stops_at("make release; git push origin later", "clean", 2);
+    // So the settings can make a push alone send every branch.
+    for setting in ["push.default matching", "remote.origin.push refs/heads/*"] {
+        let (name, value) = setting.split_once(' ').unwrap();
+        repo.git("r", &format!("config {name} {value}"));
+        repo.stops_at("git push", "clean", 2);
+        repo.git("r", &format!("config --unset {name}"));
+    }
+    repo.git("r", "config push.default current");
+    repo.passes("git push");
+    // Another remote does not have what this one has.
+    repo.git(".", "init -q --bare fork");
+    repo.git("r", "remote add fork ../fork");
+    repo.git("r", "push -q fork main");
+    repo.git("r", "push -q origin other");
+    repo.passes("git push origin other");
+    repo.stops_at("git push fork other", "clean", 2);
+    repo.git("r", "config branch.other.pushRemote fork");
+    repo.git("r", "checkout -q other");
+    repo.stops_at("git push", "clean", 2);
+    repo.git("r", "checkout -q main");
+    // A message is sent too.
+    repo.git("r", &format!("commit -q --allow-empty -m {}", repo.secret));
+    repo.stops_at("git push", "", 1);
+    // The last one and the next one of those that are read together.
+    for later in 1..=100 {
+        repo.git("r", &format!("commit -q --allow-empty -m {later}"));
+        if [49, 50, 99, 100].contains(&later) {
+            repo.stops_at("git push", "", 1);
+        }
+    }
+}
+
+#[test]
+fn a_merge_is_judged_by_what_no_parent_has() {
+    let repo = Repo::new();
+    repo.git("r", "checkout -qb other");
+    repo.write("r/theirs", "SECRET\n");
+    repo.git("r", "add theirs");
+    repo.git("r", "commit -qm theirs");
+    repo.git("r", "push -q origin other");
+    repo.git("r", "checkout -q main");
+    repo.git("r", "commit -q --allow-empty -m ours");
+    repo.git("r", "merge -q --no-ff --no-commit other");
+    repo.passes("git commit -m x");
+    repo.write("r/clean", "SECRET\n");
+    repo.git("r", "add clean");
+    repo.stops_at("git commit -m x", "clean", 1);
+    repo.git("r", "commit -qm merged");
+    repo.stops_at("git push", "clean", 1);
+}
+
+#[test]
+fn an_alias_is_what_it_stands_for() {
+    let repo = Repo::new();
+    repo.write("r/sub/a", "SECRET\n");
+    repo.git("r", "add .");
+    repo.git("r", "config alias.ci commit");
+    repo.git("r", "config alias.c-i commit");
+    repo.git("r", "config alias.again ci");
+    repo.git("r", "config alias.st status");
+    repo.git("r", "config alias.round round");
+    let config = repo.folder.path().join("r/.git/config");
+    let more = "[alias]\n\tsh = \"!git commit\"\n\tskip = commit --no-verify\n";
+    fs::write(&config, fs::read_to_string(&config).unwrap() + more).unwrap();
+    for command in [
+        "git ci -m x",
+        "git CI -m x",
+        "git c-i -m x",
+        "git again -m x",
+        "cd sub; git sh -m \"it's\"",
+        "git -c alias.x=commit x",
+    ] {
+        repo.stops_at(command, "sub/a", 1);
+    }
+    repo.passes("git st");
+    repo.passes("git unknown commit");
+    assert_eq!(repo.check("git skip -m x"), Err(Stop::ChecksOff));
+    assert!(matches!(repo.check("git round"), Err(Stop::Unknown(_))));
+}
+
+#[test]
+fn the_checks_of_the_repository_stay_on() {
+    let repo = Repo::new();
+    for command in [
+        "git commit --no-verify -m x",
+        "git commit -nm x",
+        "git push --no-verify",
+        "git $VERB --no-verify",
+        "\"$GIT\" commit --no-verify",
+        "echo ok & git commit --no-verify",
+        "(git commit --no-verify)",
+        "ssh host 'git push --no-verify'",
+        "git -c core.hooksPath=/dev/null commit -m x",
+        "HUSKY=0 git commit -m x",
+        "env HUSKY=0 git commit -m x",
+        "export LEFTHOOK=0; git commit -m x",
+        "GIT_CONFIG_KEY_0=core.hooksPath git commit -m x",
+        "git config core.hooksPath /dev/null; git commit -m x",
+        "git config --unset core.hooksPath && git push",
+    ] {
+        assert_eq!(repo.check(command), Err(Stop::ChecksOff), "{command}");
+    }
+    for command in [
+        "git commit -m 'not --no-verify'",
+        "git commit -m --no-verify",
+        "HUSKY=1 git commit -m x",
+        "echo HUSKY=0; git commit -m x",
+        "git config core.hooksPath githooks",
+        "git config core.hooksPath; git commit -m x",
+        "git push -n",
+    ] {
+        repo.passes(command);
+    }
+}
+
+#[test]
+fn a_commit_that_cannot_be_looked_through_blocks() {
+    let repo = Repo::new();
+    for command in [
+        "cd \"$DIR\" && git commit -m x",
+        "git -C \"$DIR\" push",
+        "GIT_DIR=x git commit -m x",
+        "export GIT_INDEX_FILE=x; git commit -m x",
+        "mkdir ../new && cd ../new && git init && git add . && git commit -m x",
+        // A function can go to another folder.
+        "f() { git commit -m x; }; f",
+        "alias f=cat; sudo git commit -m x",
+        "alias f=cat; sh -c 'git commit -m x'",
+        "git commit -m 'x",
+    ] {
+        let stop = repo.check(command);
+        assert!(matches!(stop, Err(Stop::Unknown(_))), "{command}: {stop:?}");
+    }
+    let lists = Lists::default();
+    let world = World {
+        home: b"/h",
+        cwd: b"/",
+        path: b"/nonexistent",
+        is_set: &|_| false,
+    };
+    let reading = Reading::new(b"git commit -m x", &world, &lists);
+    let stop = check(&reading, &Scanner::default());
+    assert!(matches!(stop, Err(Stop::Failed(_))));
+    // The parents of a merge that cannot be read.
+    repo.folder.make("r/.git/MERGE_HEAD");
+    let stop = repo.check("git commit -m x");
+    assert!(matches!(stop, Err(Stop::Failed(_))), "{stop:?}");
+}
+
+#[test]
+fn a_command_that_may_commit_is_told_from_one_that_only_says_so() {
+    let repo = Repo::new();
+    repo.write("r/sub/a", "SECRET\n");
+    repo.git("r", "add .");
+    let top = repo.folder.path().join("r");
+    let top = top.display();
+    for command in [
+        "A=1 $GIT commit -m x",
+        &format!("cd / && git -C {top} -c alias.ci=commit ci -m x"),
+    ] {
+        repo.stops_at(command, "sub/a", 1);
+    }
+    for command in [
+        "f() { cat; }; ls git commit -m x",
+        "f() { cat; }; f; echo 'git commit -m x'",
+        "f() { cat; }; sh -c 'git status'",
+        "f() { cat; }; sh -c 'echo commit'",
+        "ssh host 'git -c alias.ci=commit ci -m x'",
+        "cd \"$DIR\"; git $VERB",
+    ] {
+        repo.passes(command);
+    }
+    let command = "git -c core.hooksPath=x -c alias.ci=commit ci -m x";
+    assert_eq!(repo.check(command), Err(Stop::ChecksOff));
+}
+
+#[test]
+fn a_search_that_does_not_finish_is_an_error_unless_it_found_a_secret() {
+    let repo = Repo::new();
+    let folder = repo.folder.path().join("r");
+    let mut scanner = Scanner::default();
+    let greedy = "version = 1\nrules = [{ id = 'a', regex = 'x' }]";
+    scanner.add_rules("greedy".to_owned(), greedy).unwrap();
+    let many = "x".repeat(secret_filter::MAX_FINDINGS + 1);
+    repo.write("r/clean", &many);
+    let error = in_changes(&folder, PATH, &scanner).unwrap_err();
+    assert!(error.contains("the rules of greedy"), "{error}");
+    repo.write("r/clean", &format!("{many}\nSECRET\n"));
+    let found = in_changes(&folder, PATH, &scanner).unwrap().unwrap();
+    assert_eq!(found[0].to_string(), "clean:jwt:2");
+}
+
+#[test]
+fn the_hook_of_git_judges_what_is_staged() {
+    let repo = Repo::new();
+    let sub = repo.folder.path().join("r/sub");
+    let found = || {
+        let found = in_index(&sub, PATH, &Scanner::default()).unwrap();
+        let found = found.unwrap().into_iter().map(|found| found.to_string());
+        found.collect::<Vec<_>>()
+    };
+    assert_eq!(found(), [""; 0]);
+    repo.write("r/clean", "SECRET\n\nSECRET\n");
+    repo.git("r", "add clean");
+    assert_eq!(found(), ["clean:jwt:1", "clean:jwt:3"]);
+    // The user can let one finding pass, by its place.
+    repo.write("r/.gitleaksignore", "clean:jwt:1\n");
+    assert_eq!(found(), ["clean:jwt:3"]);
+    assert_eq!(
+        in_index(Path::new("/"), PATH, &Scanner::default()),
+        Ok(None)
+    );
+}
+
+#[test]
+fn more_new_text_than_the_limit_is_an_error() {
+    let repo = Repo::new();
+    let folder = repo.folder.path().join("r");
+    let mut scanner = Scanner::default();
+    scanner.most_new_bytes = 100;
+    repo.write("r/new", &"a\n".repeat(60));
+    let error = in_changes(&folder, PATH, &scanner).unwrap_err();
+    assert!(error.contains("more than 100 bytes"), "{error}");
+    scanner.most_new_bytes = 120;
+    assert_eq!(in_changes(&folder, PATH, &scanner), Ok(Some(vec![])));
+    // Of a link git keeps the path, even one that leads nowhere.
+    repo.folder.link("x", "r/link");
+    assert!(in_changes(&folder, PATH, &scanner).is_err());
+    scanner.most_new_bytes = 121;
+    assert_eq!(in_changes(&folder, PATH, &scanner), Ok(Some(vec![])));
+    repo.write("r/clean", "b\n");
+    assert!(in_changes(&folder, PATH, &scanner).is_err());
+}

@@ -1,0 +1,487 @@
+//! Finds the `git commit` and `git push` of a command, and looks for secrets in
+//! what they would record.
+
+pub(crate) mod content;
+mod options;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::collections::hash_map::{Entry, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use cmdfacts::text::{basename, is_one_of};
+use cmdfacts::{
+    Command, Fact, Item, Kind, Made, Node, Role, Script, Word, assigns, literal, makes, visit,
+    words_of,
+};
+
+use self::content::{Added, Error, Git, Moved, Repository, Sent};
+use self::options::{Act, Arg, Files, Globals};
+use crate::folders::is_shell;
+use crate::reading::Reading;
+use crate::secrets::{IgnoreList, Scanner, Secret};
+use crate::world::World;
+
+/// How long the rules of the rule files may take for all that is new. A hook that
+/// runs out of time could not tell what the built-in rules found.
+const TIME_FOR_ADDED: Duration = Duration::from_secs(10);
+
+/// How many aliases one command may stand behind.
+const MOST_ALIASES: usize = 8;
+
+/// The subcommands that record nothing, and that no alias can replace. A name
+/// that is missing here costs one question to git.
+const OTHERS: &str = "am apply archive bisect blame branch bundle cat-file check-ignore checkout \
+                      cherry cherry-pick clean clone config describe diff diff-tree difftool fetch \
+                      for-each-ref format-patch fsck gc grep hash-object help init log ls-files \
+                      ls-remote ls-tree merge merge-base mergetool mv name-rev notes prune pull \
+                      range-diff read-tree rebase reflog remote repack replace reset restore \
+                      rev-list rev-parse revert rm shortlog show show-ref sparse-checkout stash \
+                      status submodule switch symbolic-ref tag update-index update-ref var version \
+                      worktree write-tree";
+
+/// Why a commit or a push does not pass.
+#[derive(Debug, PartialEq)]
+pub enum Stop {
+    /// It leaves out the hooks or the signature of the repository.
+    ChecksOff,
+    Secret(Secret),
+    /// What it would record cannot be told.
+    Unknown(&'static str),
+    /// A check did not finish.
+    Failed(String),
+}
+
+impl From<Error> for Stop {
+    fn from(why: Error) -> Self {
+        Stop::Failed(why)
+    }
+}
+
+const UNREAD: Stop = Stop::Unknown("it stands in text that this check cannot read");
+
+/// Judges every commit and push of a command.
+pub fn check(reading: &Reading<'_>, scanner: &Scanner) -> Result<(), Stop> {
+    let mut gate = Gate {
+        home: reading.world,
+        calls: Vec::new(),
+        turns_off: false,
+        leads_elsewhere: false,
+        moved: Moved::default(),
+        others_ran: false,
+        aliases: 0,
+    };
+    gate.read(&reading.script, reading.text, reading.world)?;
+    if gate
+        .calls
+        .iter()
+        .all(|call| matches!(call.act, Act::Add { .. }))
+    {
+        return Ok(());
+    }
+    if gate.turns_off {
+        return Err(Stop::ChecksOff);
+    }
+    let has_commit = gate
+        .calls
+        .iter()
+        .any(|call| matches!(call.act, Act::Commit(_) | Act::Any));
+    let mut opened = Opened::new();
+    for call in &gate.calls {
+        if !call.is_remote && (has_commit || !matches!(call.act, Act::Add { .. })) {
+            gate.scan(call, scanner, &mut opened)?;
+        }
+    }
+    Ok(())
+}
+
+/// Finds the secrets in all that is new in the files of the repository around
+/// `folder`, or None where there is no repository.
+pub fn in_changes(
+    folder: &Path,
+    programs: &[u8],
+    scanner: &Scanner,
+) -> Result<Option<Vec<Secret>>, Error> {
+    let Some(repository) = Repository::open(Git::new(programs, folder, &[])?)? else {
+        return Ok(None);
+    };
+    let all = Act::Add {
+        files: Files::All,
+        untracked: true,
+        ignored: false,
+    };
+    let acts = [Act::Commit(Files::None), all];
+    scan(&repository, &acts, None, folder, scanner).map(Some)
+}
+
+/// Finds the secrets in what is staged in the repository around `folder`, or
+/// None where there is no repository.
+pub fn in_index(
+    folder: &Path,
+    programs: &[u8],
+    scanner: &Scanner,
+) -> Result<Option<Vec<Secret>>, Error> {
+    let repository = Repository::open(Git::new(programs, folder, &[])?)?;
+    let acts = [Act::Commit(Files::None)];
+    let found = repository.map(|repository| scan(&repository, &acts, None, folder, scanner));
+    found.transpose()
+}
+
+/// One use of git that puts something into a commit or sends commits.
+struct Call {
+    act: Act,
+    /// Where it may run. None where only the running shell knows.
+    folders: Option<Vec<PathBuf>>,
+    /// Commands before it may have made the folder, or the repository.
+    may_be_new: bool,
+    /// Another machine runs it.
+    is_remote: bool,
+    /// The options that name the repository.
+    options: Vec<OsString>,
+}
+
+/// The repository, if any, around each folder that git was asked about with these
+/// options.
+type Opened = HashMap<(PathBuf, Vec<OsString>), Option<Repository>>;
+
+struct Gate<'a> {
+    /// The world of the whole command.
+    home: &'a World<'a>,
+    calls: Vec<Call>,
+    /// Something in the text turns off the checks of a repository.
+    turns_off: bool,
+    /// A variable leads git to another repository.
+    leads_elsewhere: bool,
+    /// What the commands before may have given a branch.
+    moved: Moved,
+    /// One of them may have made a repository.
+    others_ran: bool,
+    aliases: usize,
+}
+
+impl Gate<'_> {
+    fn read(&mut self, script: &Script, text: &[u8], world: &World<'_>) -> Result<(), Stop> {
+        // The lists of nodes that another machine reads.
+        let mut remote: HashSet<*const Node> = HashSet::new();
+        let mut found = Ok(());
+        visit(script, text, &mut |item, text| {
+            let Item::Nodes(nodes) = item else { return };
+            let is_remote = remote.contains(&nodes.as_ptr());
+            for node in nodes {
+                if found.is_err() {
+                    return;
+                }
+                found = match &node.kind {
+                    Kind::Command(command) => {
+                        if command.name == Fact::Known(b"ssh".to_vec()) {
+                            for script in words_of(command).filter_map(|w| w.script.as_ref()) {
+                                visit(script, text, &mut |item, _| {
+                                    if let Item::Nodes(nodes) = item {
+                                        remote.insert(nodes.as_ptr());
+                                    }
+                                });
+                            }
+                        }
+                        self.command(command, text, is_remote, world)
+                    }
+                    Kind::Unread(_) if mentions_commit(&text[node.span.clone()]) => Err(UNREAD),
+                    _ => Ok(()),
+                };
+            }
+        });
+        found
+    }
+
+    fn command(
+        &mut self,
+        command: &Command,
+        text: &[u8],
+        is_remote: bool,
+        world: &World<'_>,
+    ) -> Result<(), Stop> {
+        let words: Vec<&Word> = words_of(command).collect();
+        let at = git_at(command, &words);
+        // `HUSKY=0 git commit`, and `export HUSKY=0` before it.
+        let sets = at.is_some()
+            || matches!(&command.name, Fact::Known(name)
+                if name.is_empty() || is_one_of(name, "export declare typeset"));
+        for word in words[..at.unwrap_or(words.len())].iter().filter(|_| sets) {
+            let raw = literal(word).unwrap_or(&text[word.span.clone()]);
+            if assigns(word, text) || literal(word).is_some() {
+                self.turns_off |= options::assignment_skips_checks(raw);
+                self.leads_elsewhere |= options::assignment_leads_elsewhere(raw);
+            }
+        }
+        // What git records goes into a repository that is there.
+        const MAKERS: &str = "clone init submodule worktree";
+        let may_be_new = command.cwd.made != Made::Nothing && self.others_ran;
+        let Some(at) = at else {
+            self.others_ran |= !command.trusted
+                || !matches!(&command.name, Fact::Known(name) if makes(name) == Made::Nothing);
+            // `f() { ...; }; sh -c '...'`: what the shell gets is not read.
+            let is_code =
+                |w: &&&Word| w.script.is_none() && literal(w).is_some_and(mentions_commit);
+            let is_unread = !command.trusted && words.iter().any(|word| is_shell(word));
+            return match words.iter().find(is_code) {
+                Some(_) if is_unread => Err(UNREAD),
+                _ => Ok(()),
+            };
+        };
+        let args = options::args(&words[at + 1..]);
+        let (globals, Some((name, rest))) = options::globals(&args) else {
+            return Ok(());
+        };
+        let is_filled = command.wrappers.iter().any(|name| name == b"xargs");
+        let folders = folders(command, &globals);
+        let Some((mut act, turns_off)) = options::act(name, rest, is_filled) else {
+            let name = name.as_deref().unwrap_or_default();
+            self.others_ran |= !is_one_of(name, OTHERS) || is_one_of(name, MAKERS);
+            if !is_one_of(name, OTHERS) {
+                let calls = self.calls.len();
+                self.alias(name, rest, &globals, folders.as_deref(), world)?;
+                for call in &mut self.calls[calls..] {
+                    call.is_remote |= is_remote;
+                    call.may_be_new |= may_be_new;
+                }
+            }
+            options::note_moves(name, rest, &mut self.moved);
+            self.turns_off |= name == b"config" && options::sets_hooks(rest);
+            return Ok(());
+        };
+        self.turns_off |= turns_off || globals.turns_off;
+        if let Act::Push(push) = &mut act {
+            push.moved = self.moved.clone();
+        }
+        self.calls.push(Call {
+            act,
+            folders,
+            may_be_new,
+            is_remote,
+            options: globals.repository,
+        });
+        Ok(())
+    }
+
+    // Reads what git runs for a name that is not its own.
+    fn alias(
+        &mut self,
+        name: &[u8],
+        rest: &[Arg],
+        globals: &Globals,
+        folders: Option<&[PathBuf]>,
+        world: &World<'_>,
+    ) -> Result<(), Stop> {
+        self.aliases += 1;
+        if self.aliases > MOST_ALIASES {
+            return Err(Stop::Unknown("git goes through too many aliases"));
+        }
+        let name = String::from_utf8_lossy(name);
+        // An alias of the user is the same in every folder.
+        let start = [world.folder().to_owned()];
+        for folder in folders
+            .unwrap_or(&start)
+            .iter()
+            .filter(|folder| folder.is_dir())
+        {
+            let git = Git::new(world.path, folder, &[])?;
+            let given = globals
+                .aliases
+                .iter()
+                .rfind(|(given, _)| given.eq_ignore_ascii_case(&name));
+            let value = match given {
+                Some((_, value)) => Some(value.clone()),
+                None => git.alias(&name)?,
+            };
+            let Some(value) = value else { continue };
+            // Git gives a shell the top of the repository.
+            let (code, folder) = match value.strip_prefix('!') {
+                Some(code) => {
+                    let top = Repository::open(git)?.map(|repository| repository.top);
+                    (code.to_owned(), top.unwrap_or(folder.clone()))
+                }
+                None => (format!("git {value}"), folder.clone()),
+            };
+            let mut code = code.into_bytes();
+            for arg in rest {
+                code.push(b' ');
+                code.extend(options::quoted(arg));
+            }
+            self.turns_off |= globals.turns_off;
+            let calls = self.calls.len();
+            let world = World {
+                cwd: folder.as_os_str().as_bytes(),
+                ..*world
+            };
+            self.read(&world.read(&code), &code, &world)?;
+            if folders.is_none() {
+                self.calls[calls..]
+                    .iter_mut()
+                    .for_each(|call| call.folders = None);
+            }
+        }
+        Ok(())
+    }
+
+    fn scan(&self, call: &Call, scanner: &Scanner, opened: &mut Opened) -> Result<(), Stop> {
+        let folders = call.folders.as_ref().filter(|_| !self.leads_elsewhere);
+        let Some(folders) = folders else {
+            return match call.act {
+                Act::Any => Ok(()),
+                _ => Err(Stop::Unknown("only the running shell knows its repository")),
+            };
+        };
+        for folder in folders {
+            let mut sent = None;
+            let repository = match opened.entry((folder.clone(), call.options.clone())) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) if folder.is_dir() => {
+                    let git = Git::new(self.home.path, folder, &call.options)?;
+                    // Git answers both at once.
+                    new.insert(thread::scope(|scope| {
+                        let asked = match &call.act {
+                            Act::Push(push) => Some(scope.spawn(|| git.sent_by(push))),
+                            _ => None,
+                        };
+                        let repository = Repository::open(git.clone());
+                        sent = asked.map(|asked| asked.join().expect("it does not panic"));
+                        repository
+                    })?)
+                }
+                Entry::Vacant(new) => new.insert(None),
+            };
+            match repository {
+                Some(repository) => {
+                    let acts = std::slice::from_ref(&call.act);
+                    let found = scan(repository, acts, sent.transpose()?, folder, scanner)?;
+                    if let Some(first) = found.into_iter().next() {
+                        return Err(Stop::Secret(first));
+                    }
+                }
+                None if call.may_be_new && folders.len() == 1 && call.act != Act::Any => {
+                    return Err(Stop::Unknown("its repository is not there yet"));
+                }
+                // Git fails there.
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+// Looks through all that `acts` would record. `sent` is what a push sends, where
+// that is known already.
+fn scan(
+    repository: &Repository,
+    acts: &[Act],
+    mut sent: Option<Sent>,
+    folder: &Path,
+    scanner: &Scanner,
+) -> Result<Vec<Secret>, Error> {
+    let ignored = IgnoreList::read(&[&repository.top, folder]);
+    let ignored = ignored.map_err(|e| e.to_string())?;
+    let mut secrets = Vec::new();
+    let mut bytes = 0;
+    let mut for_added = TIME_FOR_ADDED;
+    let mut unfinished = None;
+    let mut each = |file: Added| {
+        bytes += file.text.len();
+        if bytes > scanner.most_new_bytes {
+            return Err(content::too_much(scanner.most_new_bytes));
+        }
+        let path = Some(&*file.path).filter(|path| !path.is_empty());
+        let found =
+            scanner.find_in_repository(&file.text, path, &file.lines, &ignored, &mut for_added);
+        let (found, added) = found.map_err(|e| e.to_string())?;
+        for found in found {
+            secrets.push(Secret::new(&file.path, &found));
+        }
+        if let Err(e) = added {
+            unfinished.get_or_insert(e.to_string());
+        }
+        Ok(())
+    };
+    for act in acts {
+        if matches!(act, Act::Commit(_) | Act::Any) {
+            repository.staged(&mut each)?;
+        }
+        let (files, untracked) = match act {
+            Act::Push(push) => {
+                repository.outgoing(push, sent.take(), &mut each)?;
+                (&Files::None, None)
+            }
+            Act::Commit(files) => (files, None),
+            Act::Add {
+                files,
+                untracked,
+                ignored,
+            } => (files, untracked.then_some(*ignored)),
+            Act::Any => (&Files::None, None),
+        };
+        let specs = match files {
+            Files::None => continue,
+            // The whole repository, also from a folder in it.
+            Files::All => &[OsString::from(":/")][..],
+            Files::Named(specs) => specs,
+        };
+        match untracked {
+            Some(ignored) => {
+                repository.changed_and_new(specs, ignored, scanner.most_new_bytes, &mut each)?;
+            }
+            None => repository.changed(specs, &mut each)?,
+        }
+    }
+    match unfinished {
+        Some(why) if secrets.is_empty() => Err(why),
+        _ => Ok(secrets),
+    }
+}
+
+// Where a use of git may run.
+fn folders(command: &Command, globals: &Globals) -> Option<Vec<PathBuf>> {
+    if command.cwd.unsure || globals.is_unsure {
+        return None;
+    }
+    // The tree follows `-C` only where it knows all the options.
+    let is_followed = words_of(command).any(|word| word.role == Role::Chdir);
+    let to: PathBuf = globals.folders.iter().filter(|_| !is_followed).collect();
+    let dirs = command.cwd.dirs.iter();
+    Some(
+        dirs.map(|dir| Path::new(OsStr::from_bytes(dir)).join(&to))
+            .collect(),
+    )
+}
+
+// The place of `git` among the words of a command that runs it.
+fn git_at(command: &Command, words: &[&Word]) -> Option<usize> {
+    let is_git = |w: &&Word| literal(w).is_some_and(|name| basename(name) == b"git");
+    let at = words.iter().position(is_git);
+    match &command.name {
+        Fact::Known(name) if name == b"git" => at,
+        // A wrapper after which the tree does not look.
+        Fact::Known(name) => at.filter(|_| {
+            !command.trusted
+                && is_one_of(name, "command doas env exec nice nohup sudo time timeout")
+        }),
+        // `$x commit`: x may be git.
+        _ => {
+            let at = words
+                .iter()
+                .position(|w| literal(w).is_none() && w.value != Fact::Unread)?;
+            let next = words.get(at + 1).and_then(|w| literal(w))?;
+            matches!(next, b"commit" | b"push").then_some(at)
+        }
+    }
+}
+
+// Whether a text that is not read as commands holds `git` and a commit or push
+// after it.
+fn mentions_commit(text: &[u8]) -> bool {
+    let apart = |b: &u8| !b.is_ascii_alphanumeric() && !b"-_./".contains(b);
+    let mut words = text.split(apart).map(basename);
+    words.any(|word| word == b"git") && words.any(|word| matches!(word, b"commit" | b"push"))
+}

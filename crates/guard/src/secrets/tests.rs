@@ -1,0 +1,316 @@
+use std::fs;
+
+use secret_filter_fake::{fake, seed};
+
+use super::*;
+use crate::tests::Folder;
+
+fn rules(found: Result<Vec<Found>, Error>) -> Vec<String> {
+    let found = found.unwrap_or_else(|error| panic!("{error}"));
+    found.iter().map(|item| item.rule.to_string()).collect()
+}
+
+fn in_repository(scanner: &Scanner, text: &str, path: &str, ignored: &IgnoreList) -> Vec<String> {
+    let mut time = Duration::from_secs(10);
+    let found = scanner.find_in_repository(text.as_bytes(), Some(path), &[], ignored, &mut time);
+    rules(found.and_then(|(found, added)| added.map(|()| found)))
+}
+
+#[test]
+fn each_place_acts_on_its_own_findings() {
+    let scanner = Scanner::default();
+    let none = IgnoreList::default();
+    for (rule, masks, blocks) in [
+        ("github-pat", true, true),
+        ("jwt", true, true),
+        ("vendor-token", true, true),
+        ("bearer-token", true, false),
+        ("url-login", true, false),
+        ("assigned-value", true, false),
+        ("generic-api-key", false, true),
+        ("generic-named-value", false, false),
+        ("generic-joined-reference-id", false, true),
+        ("generic-joined-idempotency-key", false, true),
+    ] {
+        let made = fake(rule, seed()).text;
+        let text = made.as_bytes();
+        let held = |found| rules(found).iter().any(|found| found == rule);
+        assert!(held(scanner.find_in_prompt(text)), "{rule}");
+        assert_eq!(held(scanner.find_in_output(text, &[])), masks, "{rule}");
+        assert_eq!(held(scanner.find_in_input(text, None)), blocks, "{rule}");
+        let found = in_repository(&scanner, &made, "a.txt", &none);
+        assert_eq!(found.iter().any(|found| found == rule), blocks, "{rule}");
+    }
+}
+
+const ADDED: &str = "
+version = 1
+rules = [
+  { id = 'jwt', regex = 'key-[0-9]' },
+  { id = 'number', regex = 'CUST-[0-9]+', class = 'personal' },
+]
+";
+
+#[test]
+fn a_rule_file_adds_to_each_place_by_the_class_of_a_rule() {
+    let mut scanner = Scanner::default();
+    scanner.add_rules("rules".to_owned(), ADDED).unwrap();
+    let none = IgnoreList::default();
+    for (text, masks, blocks) in [("key-1", true, true), ("CUST-1", true, false)] {
+        let is_found = |found| !rules(found).is_empty();
+        let bytes = text.as_bytes();
+        assert_eq!(is_found(scanner.find_in_output(bytes, &[])), masks);
+        assert_eq!(is_found(scanner.find_in_prompt(bytes)), blocks);
+        assert_eq!(is_found(scanner.find_in_input(bytes, None)), blocks);
+        let found = in_repository(&scanner, text, "a.txt", &none);
+        assert_eq!(!found.is_empty(), blocks);
+    }
+    // The built-in rule of the same name goes on.
+    let token = fake("jwt", seed()).text;
+    let both = format!("CUST-1 {token}");
+    let found = scanner.find_in_output(both.as_bytes(), &[]);
+    assert_eq!(rules(found), ["jwt", "number"]);
+}
+
+#[test]
+fn a_rule_file_that_finds_too_much_hides_no_other_finding() {
+    let mut scanner = Scanner::default();
+    let greedy = "version = 1\nrules = [{ id = 'a', regex = 'x' }]";
+    scanner.add_rules("greedy".to_owned(), greedy).unwrap();
+    scanner.add_rules("other".to_owned(), ADDED).unwrap();
+    let many = "x".repeat(secret_filter::MAX_FINDINGS + 1);
+    let unfinished = scanner.find_in_input(many.as_bytes(), None).unwrap_err();
+    let why = unfinished.to_string();
+    assert!(why.starts_with("the rules of greedy: "), "{why}");
+    assert!(scanner.find_in_prompt(many.as_bytes()).is_err());
+    assert!(scanner.find_in_output(many.as_bytes(), &[]).is_err());
+
+    // The first is found by the built-in rule of this name.
+    let token = fake("jwt", seed()).text;
+    for text in [&*token, "key-1"] {
+        let text = format!("{many}\n{text}\n");
+        let text = text.as_bytes();
+        assert_eq!(rules(scanner.find_in_input(text, None)), ["jwt"]);
+        assert_eq!(rules(scanner.find_in_prompt(text)), ["jwt"]);
+        let none = IgnoreList::default();
+        let mut time = Duration::from_secs(10);
+        let found = scanner.find_in_repository(text, None, &[], &none, &mut time);
+        let (found, added) = found.unwrap();
+        assert_eq!(rules(Ok(found)), ["jwt"]);
+        assert!(added.is_err());
+    }
+}
+
+#[test]
+fn an_allow_comment_counts_in_the_repository_alone() {
+    let text = format!("{} # gitleaks:allow\n", fake("jwt", seed()).text);
+    let scanner = Scanner::default();
+    let none = IgnoreList::default();
+    assert_eq!(in_repository(&scanner, &text, "a", &none), [""; 0]);
+    assert_eq!(
+        rules(scanner.find_in_input(text.as_bytes(), Some("a"))),
+        ["jwt"]
+    );
+}
+
+#[test]
+fn known_values_are_found_in_output() {
+    let scanner = Scanner::default();
+    let found = scanner.find_in_output(b"a plain-word b plain-word", &["plain-word"]);
+    let places: Vec<_> = found.unwrap().iter().map(|f| (f.start, f.end)).collect();
+    assert_eq!(places, [(2, 12), (15, 25)]);
+}
+
+#[test]
+fn a_checksum_of_a_lockfile_is_no_secret() {
+    let scanner = Scanner::default();
+    let none = IgnoreList::default();
+    // Not every value looks like a secret in this line.
+    let line = (seed()..).find_map(|seed| {
+        let hash = fake("generic-api-key", seed);
+        let hash = hash.value().chars().filter(char::is_ascii_alphanumeric);
+        let hash: String = hash.cycle().take(43).collect();
+        let line = format!("example.com/token v1.0.0 h1:{hash}=\n");
+        let found = rules(scanner.find_in_input(line.as_bytes(), None));
+        (found == ["generic-api-key"]).then_some(line)
+    });
+    let text = line.unwrap() + fake("jwt", seed()).value() + "\n";
+    let blocked = |path| {
+        [
+            rules(scanner.find_in_input(text.as_bytes(), Some(path))),
+            in_repository(&scanner, &text, path, &none),
+        ]
+    };
+    assert_eq!(blocked("a/go.sum"), [["jwt"], ["jwt"]]);
+    assert_eq!(
+        blocked("a/sums"),
+        [["generic-api-key", "jwt"], ["generic-api-key", "jwt"]]
+    );
+}
+
+#[test]
+fn an_ignore_file_covers_a_rule_at_a_line_of_a_file() {
+    let folder = Folder::new("ignore");
+    let heuristic = fake("generic-api-key", seed()).text;
+    let token = fake("jwt", seed()).text;
+    let text = format!("first\n{heuristic}\n{token}\n");
+    let line = 3 + heuristic.matches('\n').count();
+    let scanner = Scanner::default();
+    for (entry, left) in [
+        ("# a.txt:generic-api-key:2", &["generic-api-key", "jwt"][..]),
+        ("a.txt:generic-api-key:2", &["jwt"]),
+        ("a.txt:agent-guard-reference-id-concatenation:2", &["jwt"]),
+        ("b.txt:generic-api-key:2", &["generic-api-key", "jwt"]),
+        ("a.txt:generic-api-key:1", &["generic-api-key", "jwt"]),
+        (&format!("a.txt:jwt:{line}"), &["generic-api-key"]),
+        // The old name stands for no rule with a sure shape.
+        (
+            &format!("a.txt:generic-api-key:{line}"),
+            &["generic-api-key", "jwt"],
+        ),
+    ] {
+        fs::write(folder.path().join(IGNORE_FILE), entry).unwrap();
+        let ignored = IgnoreList::read(&[&folder.path().join("missing"), folder.path()]).unwrap();
+        let mut found = in_repository(&scanner, &text, "a.txt", &ignored);
+        found.dedup();
+        assert_eq!(found, left, "{entry}");
+    }
+    folder.make("folder/.gitleaksignore");
+    assert!(IgnoreList::read(&[&folder.path().join("folder")]).is_err());
+}
+
+#[test]
+fn the_pieces_of_a_large_text_share_their_ends() {
+    for text in [
+        vec![b'a'; MAX_INPUT_BYTES * 2],
+        // The only line break is too far away to cut there.
+        [&b"a\n"[..], &vec![b'a'; MAX_INPUT_BYTES * 2]].concat(),
+        b"0123456789abcde\n".repeat(MAX_INPUT_BYTES / 8),
+    ] {
+        let pieces = pieces(&text);
+        assert_eq!(pieces[0].start, 0);
+        assert_eq!(pieces.last().unwrap().end, text.len());
+        for pair in pieces.windows(2) {
+            assert!(pair[0].len() <= PIECE_BYTES);
+            assert!(pair[0].end - pair[1].start >= PIECE_OVERLAP);
+            if text[15] == b'\n' {
+                assert_eq!(text[pair[1].start - 1], b'\n');
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_text_is_searched_to_its_end() {
+    let token = fake("jwt", seed()).text;
+    let mut text = b"0123456789abcde\n".repeat(MAX_INPUT_BYTES / 16 + 1);
+    let lines = text.len() / 16;
+    text.extend(token.as_bytes());
+    let found = Scanner::default().find_in_input(&text, None).unwrap();
+    let [found] = &found[..] else {
+        panic!("{} findings", found.len());
+    };
+    assert_eq!((&*found.rule, found.line), ("jwt", lines + 1));
+    assert_eq!((found.start, found.end), (lines * 16, text.len()));
+}
+
+#[test]
+fn the_old_name_of_the_vendor_rule_covers_that_rule_alone() {
+    let folder = Folder::new("ignore-vendor");
+    let entry = "a.txt:agent-guard-vendor-token-shape:1";
+    fs::write(folder.path().join(IGNORE_FILE), entry).unwrap();
+    let ignored = IgnoreList::read(&[folder.path()]).unwrap();
+    let scanner = Scanner::default();
+    for (rule, is_covered) in [("vendor-token", true), ("jwt", false)] {
+        let text = fake(rule, seed()).text;
+        let found = in_repository(&scanner, &text, "a.txt", &ignored);
+        assert_eq!(!found.contains(&rule.to_owned()), is_covered, "{rule}");
+    }
+}
+
+#[test]
+fn a_configuration_leaves_files_out_by_their_path_in_a_repository() {
+    let folder = Folder::new("config-path");
+    let file = folder.path().join("a.toml");
+    let config = "[allowlist]\npaths = ['''^docs/''']\n\
+                  [[rules]]\nid = \"mine\"\nregex = '''mine-[0-9]+'''\n";
+    fs::write(&file, config).unwrap();
+    let scanner = Scanner::with_config(&file, false).unwrap();
+    let none = IgnoreList::default();
+    for (path, is_left_out) in [("docs/a", true), ("a", false)] {
+        assert_eq!(scanner.excludes_path(path).unwrap(), is_left_out, "{path}");
+        let found = in_repository(&scanner, "mine-1", path, &none);
+        assert_eq!(found.is_empty(), is_left_out, "{path}");
+    }
+}
+
+#[test]
+fn an_added_rule_ends_with_the_time_it_is_given() {
+    let mut scanner = Scanner::default();
+    scanner.add_rules("rules".to_owned(), ADDED).unwrap();
+    let none = IgnoreList::default();
+    let mut time = Duration::ZERO;
+    let text = b"key-1\n".repeat(1000);
+    let found = scanner.find_in_repository(&text, None, &[], &none, &mut time);
+    assert!(found.unwrap().1.is_err());
+}
+
+#[test]
+fn a_configuration_adds_to_the_built_in_rules_or_replaces_them() {
+    let folder = Folder::new("config");
+    let write = |name: &str, text: &str| {
+        let file = folder.path().join(name);
+        fs::write(&file, text).unwrap();
+        file
+    };
+    let rule = |id: &str| format!("[[rules]]\nid = \"{id}\"\nregex = '''{id}-[0-9]+'''\n");
+    let token = fake("jwt", seed()).text;
+    let text = format!("mine-1 base-1\n{token}");
+    let text = text.as_bytes();
+
+    let alone = write("alone.toml", &rule("mine"));
+    let scanner = Scanner::with_config(&alone, false).unwrap();
+    assert_eq!(rules(scanner.find_in_input(text, None)), ["mine"]);
+    // Output is masked by the built-in rules all the same.
+    assert!(rules(scanner.find_in_output(text, &[])).contains(&"jwt".to_owned()));
+
+    let base = write(
+        "base.toml",
+        &format!("[Extend]\nuseDefault = true\n{}", rule("base")),
+    );
+    let extended = write(
+        "extended.toml",
+        &format!("[extend]\npath = '{}'\n{}", base.display(), rule("mine")),
+    );
+    let scanner = Scanner::with_config(&extended, false).unwrap();
+    let mut found = rules(scanner.find_in_input(text, None));
+    found.sort();
+    assert_eq!(found, ["base", "jwt", "mine"]);
+
+    // What the third file extends is not read.
+    let extends = |name: &str| {
+        let file = folder.path().join(name);
+        format!("[extend]\npath = '{}'\n", file.display())
+    };
+    write("third.toml", &(extends("missing.toml") + &rule("mine")));
+    write("second.toml", &extends("third.toml"));
+    let first = write("first.toml", &extends("second.toml"));
+    let scanner = Scanner::with_config(&first, false).unwrap();
+    assert_eq!(rules(scanner.find_in_input(text, None)), ["mine"]);
+
+    let relative = write("relative.toml", "[extend]\npath = 'base.toml'\n");
+    let broken = write("broken.toml", "[[rules]\n");
+    let bad_rule = write("bad.toml", "[[rules]]\nid = \"a\"\nregex = '''('''\n");
+    for file in [
+        relative,
+        broken,
+        bad_rule,
+        folder.path().join("missing.toml"),
+    ] {
+        let error = Scanner::with_config(&file, false).err().expect("no error");
+        assert!(
+            error.to_string().contains(&*file.to_string_lossy()),
+            "{error}"
+        );
+    }
+}
