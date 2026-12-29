@@ -1,0 +1,897 @@
+//! Takes the secrets out of what a tool printed.
+
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
+use std::ops::Range;
+
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
+use regex::Regex;
+use secret_filter::{Found, Origin, secret_values};
+use serde_json::{Map, Value};
+
+use crate::secrets::{Error, Scanner};
+use crate::tools::is_figma_key;
+
+/// What stands in the place of a secret.
+pub const MASK: &str = "[REDACTED]";
+
+/// Values that are secret wherever they stand in an output.
+///
+/// It has no `Debug`, so that no message can hold them.
+#[derive(Default)]
+pub struct KnownValues {
+    /// The names of the variables that have the first of the values, in the same
+    /// order.
+    variables: Vec<String>,
+    values: Vec<String>,
+}
+
+impl KnownValues {
+    /// The values of the variables whose names mean a secret. Short and common
+    /// values, paths and plain addresses are left out, because an output has them
+    /// for other reasons too.
+    pub fn of_variables(variables: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        let text = |text: OsString| text.to_string_lossy().into_owned();
+        let all: Vec<(String, String)> = variables
+            .into_iter()
+            .map(|(name, value)| (text(name), text(value)))
+            .collect();
+        let secrets = secret_values(all.iter().map(|(name, value)| (&**name, &**value)));
+        let (variables, values) = secrets
+            .iter()
+            .map(|secret| (secret.name.to_owned(), secret.value.to_owned()))
+            .unzip();
+        KnownValues { variables, values }
+    }
+
+    /// Tells what gave each secret away.
+    fn sources(&self, found: &[Found]) -> Sources {
+        let mut variables = BTreeSet::new();
+        let mut places = Vec::new();
+        for item in found {
+            let names = item.literals.iter().filter_map(|i| self.variables.get(*i));
+            for name in names {
+                variables.insert(name);
+                places.push(item.start..item.end);
+            }
+        }
+        // A rule often finds the value of a variable too.
+        let places = merge(places);
+        let is_apart = |item: &&Found| {
+            let next = places.partition_point(|place| place.end <= item.start);
+            places.get(next).is_none_or(|place| item.end <= place.start)
+        };
+        let rules: BTreeSet<&str> = found
+            .iter()
+            .filter(is_apart)
+            .map(|item| match item.origin {
+                Origin::Literal => "env-file-value",
+                _ => &*item.rule,
+            })
+            .collect();
+        // Also what a rule found at the same place counts here.
+        let is_variable = |item: &Found| {
+            let mut literals = item.literals.iter();
+            literals.len() > 0 && literals.all(|i| *i < self.variables.len())
+        };
+        Sources {
+            only_variables: !found.is_empty() && found.iter().all(is_variable),
+            variables: variables.into_iter().cloned().collect(),
+            rules: rules.into_iter().map(str::to_owned).collect(),
+        }
+    }
+}
+
+/// Adds values that belong to no variable.
+impl Extend<String> for KnownValues {
+    fn extend<T: IntoIterator<Item = String>>(&mut self, values: T) {
+        self.values.extend(values);
+    }
+}
+
+/// What the search for secrets in an output knows about its call.
+#[derive(Default)]
+pub struct Known<'a> {
+    pub values: KnownValues,
+    /// The paths that the model gave to the tool. The host compares them.
+    pub paths: &'a [&'a str],
+    /// The tool belongs to Figma, where the key of a file opens nothing.
+    pub is_figma: bool,
+}
+
+/// What became of a result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outcome {
+    Unchanged,
+    Masked,
+    /// A word that the host checks had to go. It may drop the new result and
+    /// show the old one.
+    Refusable,
+}
+
+/// What gave the secrets in an output away. It holds names and no value.
+#[derive(Debug, PartialEq)]
+pub struct Sources {
+    /// The variables whose values stand in the output.
+    pub variables: Vec<String>,
+    /// The rules that found something else than these values. The rule
+    /// `env-file-value` stands for a value of a `.env` file.
+    pub rules: Vec<String>,
+    /// Whether nothing in the output would be masked without the values of
+    /// variables.
+    pub only_variables: bool,
+}
+
+impl Scanner {
+    /// The text without its secrets, or `None` if it holds none.
+    pub fn mask_text(
+        &self,
+        text: &[u8],
+        known: &KnownValues,
+    ) -> Result<Option<(Vec<u8>, Sources)>, Error> {
+        let found = self.find_in_output(text, &known.values)?;
+        let ranges = with_copies(text, &found, known)?;
+        Ok((!ranges.is_empty()).then(|| (replace(text, 0, &ranges), known.sources(&found))))
+    }
+
+    /// Masks the secrets in the strings of a result.
+    ///
+    /// The names of fields stay, because two of them could become the same one,
+    /// and so do the bytes of images.
+    pub fn mask_result(
+        &self,
+        result: &mut Value,
+        known: &Known<'_>,
+    ) -> Result<(Outcome, Sources), Error> {
+        let mut leaves = Vec::new();
+        collect(result, &mut Vec::new(), &[], known, &mut leaves);
+        // One search over all strings also finds a key that is cut into lines.
+        let texts: Vec<&str> = leaves.iter().map(|leaf| leaf.text.as_str()).collect();
+        let joined = texts.join("\n");
+        let mut found = self.find_in_output(joined.as_bytes(), &known.values.values)?;
+        if known.is_figma {
+            let field = Regex::new(r#""(?:fileKey|file_key)"\s*:\s*"[A-Za-z0-9]{22}""#).unwrap();
+            let fields: Vec<_> = field
+                .find_iter(&joined)
+                .map(|field| field.range())
+                .collect();
+            found.retain(|item| {
+                let mut around = fields.iter();
+                !around.any(|field| field.contains(&item.start) && item.end <= field.end)
+            });
+        }
+        let ranges = with_copies(joined.as_bytes(), &found, &known.values)?;
+
+        let mut start = 0;
+        let outcome = change(leaves, |text| {
+            let offset = start;
+            start += text.len() + 1;
+            // A NUL can cut a secret in two.
+            if text.contains('\0') {
+                return MASK.to_owned();
+            }
+            let masked = replace(text.as_bytes(), offset, &ranges);
+            // A range that ends inside of a character leaves a part of it.
+            String::from_utf8(masked).unwrap_or_else(|_| MASK.to_owned())
+        });
+        let mut sources = known.values.sources(&found);
+        sources.only_variables &= !joined.contains('\0');
+        Ok((outcome, sources))
+    }
+}
+
+/// Masks every string of a result that could not be checked.
+pub fn withhold(result: &mut Value) -> Outcome {
+    let mut leaves = Vec::new();
+    let nothing = Known::default();
+    collect(result, &mut Vec::new(), &[], &nothing, &mut leaves);
+    change(leaves, |text| match text {
+        "" => String::new(),
+        _ => MASK.to_owned(),
+    })
+}
+
+struct Leaf<'a> {
+    text: &'a mut String,
+    place: Place,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Text,
+    /// A field that the host reads as one of a few words, with another text.
+    Word,
+    /// What the host has to get back as it is.
+    Fixed,
+}
+
+fn change(leaves: Vec<Leaf<'_>>, mut mask: impl FnMut(&str) -> String) -> Outcome {
+    let mut outcome = Outcome::Unchanged;
+    for leaf in leaves {
+        let masked = mask(leaf.text);
+        if leaf.place == Place::Fixed || masked == *leaf.text {
+            continue;
+        }
+        *leaf.text = masked;
+        if leaf.place == Place::Word {
+            outcome = Outcome::Refusable;
+        } else if outcome == Outcome::Unchanged {
+            outcome = Outcome::Masked;
+        }
+    }
+    outcome
+}
+
+enum Step<'a> {
+    Key(&'a str),
+    Index,
+}
+
+// `image` leads to the bytes of an image, which no rule can read.
+fn collect<'a>(
+    value: &'a mut Value,
+    path: &mut Vec<Step<'a>>,
+    image: &[&str],
+    known: &Known<'_>,
+    out: &mut Vec<Leaf<'a>>,
+) {
+    match value {
+        Value::Object(members) => {
+            let image = if image.is_empty() {
+                image_in(members)
+            } else {
+                image
+            };
+            for (key, member) in members.iter_mut() {
+                let inside = match image {
+                    [first, rest @ ..] if first == key => rest,
+                    _ => &[],
+                };
+                let holds_figma_key =
+                    || member.as_str().is_some_and(|text| is_figma_key(key, text));
+                if image == [key.as_str()] || known.is_figma && holds_figma_key() {
+                    continue;
+                }
+                path.push(Step::Key(key));
+                collect(member, path, inside, known, out);
+                path.pop();
+            }
+        }
+        Value::Array(items) => {
+            path.push(Step::Index);
+            for item in items {
+                collect(item, path, &[], known, out);
+            }
+            path.pop();
+        }
+        Value::String(text) => {
+            let is_own = || {
+                matches!(path.last(), Some(Step::Key("filePath" | "notebook_path")))
+                    && known.paths.contains(&text.as_str())
+            };
+            let place = match host_word(path, text) {
+                Some(true) => Place::Fixed,
+                _ if is_own() => Place::Fixed,
+                Some(false) => Place::Word,
+                None => Place::Text,
+            };
+            out.push(Leaf { text, place });
+        }
+        _ => {}
+    }
+}
+
+/// Where a block holds an image or a PDF file, if it is one. The hosts and the
+/// protocols have a shape each.
+fn image_in(block: &Map<String, Value>) -> &'static [&'static str] {
+    let is_image = |kind: &Value| {
+        matches!(
+            kind.as_str(),
+            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf")
+        )
+    };
+    let field = |name: &str| block.get(name).unwrap_or(&Value::Null);
+    let (source, file) = (field("source"), field("file"));
+    match field("type").as_str() {
+        Some("image" | "document")
+            if source["type"] == "base64" && is_image(&source["media_type"]) =>
+        {
+            &["source", "data"]
+        }
+        Some("image") if is_image(&file["type"]) => &["file", "base64"],
+        Some("pdf") => &["file", "base64"],
+        Some("image") if is_image(field("mimeType")) => &["data"],
+        _ if is_image(field("mediaType")) => &["base64"],
+        _ => &[],
+    }
+}
+
+/// Whether the host reads the field at `path` as one of a few words, and then
+/// whether `text` is one of them. They come from the output schemas of the tools
+/// of Claude Code and from the content blocks of its API.
+fn host_word(path: &[Step<'_>], text: &str) -> Option<bool> {
+    use Step::{Index, Key};
+    let words: &[&str] = match path {
+        // The value of a script is its own.
+        [Key("result"), _, ..] => return None,
+        [Key("stoppedBy")] => &["user", "refusal"],
+        [Key("neverRan")] => &["person", "other"],
+        [Key("status")] => &["inline", "forked"],
+        [Key("gitDiff"), Key("status")] => &["modified", "added"],
+        [Key("provenance"), Index, Key("authority")] => &[
+            "human-principal",
+            "human-other",
+            "peer-agent",
+            "world-event",
+        ],
+        [Key("gitOperation"), Key(_), Key("kind")] => &["committed", "amended", "cherry-picked"],
+        [Key("gitOperation"), Key(_), Key("action")] => &[
+            "merged",
+            "rebased",
+            "created",
+            "edited",
+            "commented",
+            "closed",
+            "reopened",
+            "ready",
+            "draft",
+            "auto-merge-enabled",
+            "auto-merge-disabled",
+        ],
+        [
+            ..,
+            Key(
+                "type" | "media_type" | "mimeType" | "mediaType" | "encoding" | "mode"
+                | "cell_type",
+            ),
+        ] => &[
+            "text",
+            "image",
+            "document",
+            "search_result",
+            "browser_state",
+            "tool_reference",
+            "tool_use",
+            "tool_result",
+            "thinking",
+            "redacted_thinking",
+            "base64",
+            "url",
+            "file",
+            "content",
+            "pdf",
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "application/pdf",
+            "text/plain",
+            "notebook",
+            "parts",
+            "file_unchanged",
+            "create",
+            "update",
+            "files_with_matches",
+            "count",
+            "code",
+            "markdown",
+        ],
+        _ => return None,
+    };
+    Some(words.contains(&text))
+}
+
+/// Adds every other place where one of the found values stands. A command often
+/// prints a value a second time without the name that gave it away. The places of
+/// the `known` values are all there already.
+fn with_copies(
+    text: &[u8],
+    found: &[Found],
+    known: &KnownValues,
+) -> Result<Vec<Range<usize>>, Error> {
+    let mut ranges = merge(found.iter().map(|item| item.start..item.end).collect());
+    let is_known = |item: &Found| {
+        let value = &text[item.start..item.end];
+        let mut literals = item.literals.iter();
+        literals.any(|i| known.values[*i].as_bytes() == value)
+    };
+    let found: Vec<&Found> = found.iter().filter(|item| !is_known(item)).collect();
+    // Two rules can take another part of one value each.
+    let values = found.iter().map(|item| &text[item.start..item.end]);
+    let is_word = |value: &[u8]| value.iter().all(u8::is_ascii_alphabetic);
+    let is_short_mix = |value: &[u8]| {
+        let has = |kind: fn(&u8) -> bool| value.iter().any(kind);
+        value.len() >= 4 && has(u8::is_ascii_alphabetic) && has(u8::is_ascii_digit)
+    };
+    let mut values: Vec<&[u8]> = values
+        .filter(|value| {
+            is_distinct(value) || is_word(value) && value.len() >= 8 || is_short_mix(value)
+        })
+        .collect();
+    values.sort_unstable();
+    // A short word is too ordinary to look for, unless the two words behind it
+    // are there again too: then it begins a value of several words. Two words
+    // are not enough, as `token = match self` shows.
+    let own: HashSet<Range<usize>> = found
+        .iter()
+        .filter_map(|item| {
+            let mut end = item.end;
+            for _ in 0..2 {
+                let next = text[end..].strip_prefix(b" ")?;
+                let len = next.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+                end += (len > 0).then_some(1 + len)?;
+            }
+            let phrase = item.start..end;
+            let is_new = values.binary_search(&&text[phrase.clone()]).is_err();
+            (is_new && is_word(&text[item.start..item.end])).then_some(phrase)
+        })
+        .collect();
+    values.extend(own.iter().map(|phrase| &text[phrase.clone()]));
+    values.sort_unstable();
+    values.dedup();
+    if values.is_empty() {
+        return Ok(ranges);
+    }
+    // Not a DFA, the default for few values: for a long value that repeats
+    // itself, the time to build one grows with the square of the length.
+    let search = AhoCorasick::builder()
+        .kind(Some(AhoCorasickKind::ContiguousNFA))
+        .build(&values)
+        .map_err(Error::new)?;
+    let copies = search
+        .find_overlapping_iter(text)
+        .map(|copy| copy.range())
+        .filter(|range| {
+            let is_rare = range.len() >= 6 && text[range.clone()].iter().any(u8::is_ascii_digit);
+            is_rare || stands_alone(text, range)
+        })
+        // The rules did not take the other words where they found the first.
+        .filter(|range| !own.contains(range));
+    ranges.extend(copies);
+    Ok(merge(ranges))
+}
+
+/// Whether a value is unlikely to be an ordinary word: eight bytes or more, and
+/// two of letters, digits and other characters.
+pub(crate) fn is_distinct(value: &[u8]) -> bool {
+    let kinds = [
+        value.iter().any(u8::is_ascii_alphabetic),
+        value.iter().any(u8::is_ascii_digit),
+        value.iter().any(|b| !b.is_ascii_alphanumeric()),
+    ];
+    value.len() >= 8 && kinds.iter().filter(|kind| **kind).count() >= 2
+}
+
+/// Whether no letter, digit, `_` or `-` touches the range. A value of words,
+/// such as `my-service`, is otherwise part of a longer name. The letter of an
+/// escape like `\n` does not count, nor an option such as `-p`, nor the `-` of a
+/// default as in `${NAME:-value}`.
+fn stands_alone(text: &[u8], range: &Range<usize>) -> bool {
+    let in_name = |b: &u8| b.is_ascii_alphanumeric() || b"_-".contains(b);
+    let before = &text[..range.start];
+    let is_apart = match before {
+        [.., b':', b'-'] => true,
+        [.., b'\\', letter] | [.., b' ' | b'\t' | b'\n', b'-', letter] => {
+            letter.is_ascii_alphabetic() || !in_name(letter)
+        }
+        [name @ .., b'-'] => {
+            let is_part = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+            let start = name.iter().rposition(|b| !is_part(b));
+            start.is_some_and(|at| name[..=at].ends_with(b"${") && at + 1 < name.len())
+        }
+        _ => !before.last().is_some_and(in_name),
+    };
+    is_apart && !text.get(range.end).is_some_and(in_name)
+}
+
+/// Sorts the ranges and joins those that overlap.
+fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start < last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// Masks the ranges. `text` starts at `offset` in the text that they count from,
+/// and one can begin or end outside of it.
+fn replace(text: &[u8], offset: usize, ranges: &[Range<usize>]) -> Vec<u8> {
+    let end = offset + text.len();
+    let first = ranges.partition_point(|range| range.end <= offset);
+    let mut out = Vec::with_capacity(text.len());
+    let mut copied = 0;
+    for range in ranges[first..].iter().take_while(|range| range.start < end) {
+        let start = range.start.max(offset) - offset;
+        out.extend_from_slice(&text[copied..start]);
+        out.extend_from_slice(MASK.as_bytes());
+        copied = range.end.min(end) - offset;
+    }
+    out.extend_from_slice(&text[copied..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use secret_filter_fake::{fake, seed};
+    use serde_json::json;
+
+    use super::*;
+
+    fn mask(result: &Value, known: &Known<'_>) -> (Outcome, Value) {
+        let mut result = result.clone();
+        let (outcome, _) = Scanner::default().mask_result(&mut result, known).unwrap();
+        (outcome, result)
+    }
+
+    #[test]
+    fn a_secret_goes_wherever_it_stands_and_the_rest_stays() {
+        let token = fake("github-pat", seed());
+        let token = token.value();
+        let result = json!({
+            "stdout": format!("a\nGH={token} b"),
+            "lines": [format!("{token}x"), "plain", 3, null, true],
+            "nul": "a\0b",
+        });
+        let (outcome, masked) = mask(&result, &Known::default());
+        assert_eq!(outcome, Outcome::Masked);
+        assert_eq!(masked["stdout"], "a\nGH=[REDACTED] b");
+        assert!(!masked.to_string().contains(token), "seed {}", seed());
+        assert_eq!(masked["lines"][1], "plain");
+        assert_eq!(masked["nul"], "[REDACTED]");
+
+        let clean = json!({"stdout": "a", "n": [1, "b"]});
+        let same = (Outcome::Unchanged, clean.clone());
+        assert_eq!(mask(&clean, &Known::default()), same);
+    }
+
+    #[test]
+    fn a_value_goes_a_second_time_without_its_name() {
+        let text = fake("generic-api-key", seed());
+        let value = text.value();
+        let both = format!("{}\nagain {value}.", text.text);
+        let nothing = KnownValues::default();
+        let masked = Scanner::default().mask_text(both.as_bytes(), &nothing);
+        let masked = masked.unwrap();
+        let masked = String::from_utf8(masked.unwrap().0).unwrap();
+        assert!(!masked.contains(value), "seed {}", seed());
+        assert!(masked.ends_with("again [REDACTED]."), "seed {}", seed());
+    }
+
+    #[test]
+    fn a_known_value_goes_from_an_output_without_any_rule() {
+        let mut known = Known::default();
+        known.values.extend(["quiet-harbor-7".to_owned()]);
+        let result = json!("seed quiet-harbor-7 quiet-harbor");
+        let (_, masked) = mask(&result, &known);
+        assert_eq!(masked, "seed [REDACTED] quiet-harbor");
+    }
+
+    #[test]
+    fn the_value_of_a_variable_goes_in_any_shape_and_beside_any_text() {
+        for shape in ["strong-password", "word", "passphrase", "hex-key", "uuid"] {
+            let value = fake(shape, seed());
+            let value = value.value();
+            for name in ["DB_PASSWORD", "STRIPE_KEY", "AWS_CREDENTIALS"] {
+                let known = Known {
+                    values: KnownValues::of_variables([(name.into(), value.into())]),
+                    ..Known::default()
+                };
+                let result = json!([
+                    value,
+                    format!("x{value}y"),
+                    format!("error: token: {value}")
+                ]);
+                let (_, masked) = mask(&result, &known);
+                let shows = masked.to_string().contains(value);
+                assert!(!shows, "{shape} {name}, seed {}", seed());
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_inside_of_another_one_and_one_of_two_lines_go_as_a_whole() {
+        let login = fake("url-login", seed());
+        let block = fake("assigned-block", seed());
+        assert_eq!(block.text.trim().lines().count(), 2);
+        let known = Known {
+            values: KnownValues::of_variables([
+                ("LOGIN_PASSWORD".into(), login.value().into()),
+                ("ADDRESS_SECRET".into(), login.text.as_str().into()),
+                ("BLOCK_SECRET".into(), block.text.as_str().into()),
+            ]),
+            ..Known::default()
+        };
+        let result = json!([login.text, login.value(), block.text.trim()]);
+        let (_, masked) = mask(&result, &known);
+        assert!(masked == json!([MASK, MASK, MASK]), "seed {}", seed());
+    }
+
+    #[test]
+    fn the_sources_name_each_variable_and_the_rules_that_found_more() {
+        let [word, other] = [0, 1].map(|i| fake("word", seed() + i).value().to_owned());
+        let token = fake("github-pat", seed()).value().to_owned();
+        let variables = [
+            ("OTHER_TOKEN", &word),
+            ("APP_TOKEN", &word),
+            ("GITHUB_TOKEN", &token),
+        ];
+        let variables = variables.map(|(name, value)| (name.into(), value.into()));
+        let mut known = Known {
+            values: KnownValues::of_variables(variables),
+            ..Known::default()
+        };
+        known.values.extend([other.clone()]);
+        for (text, names, rules, only_variables) in [
+            ("nothing", &[][..], &[][..], false),
+            (&word, &["APP_TOKEN", "OTHER_TOKEN"], &[], true),
+            (
+                &format!("{word} a\0b"),
+                &["APP_TOKEN", "OTHER_TOKEN"],
+                &[],
+                false,
+            ),
+            // A rule finds this one too.
+            (&token, &["GITHUB_TOKEN"], &[], false),
+            (&other, &[], &["env-file-value"], false),
+            (
+                &format!("{word} {other}"),
+                &["APP_TOKEN", "OTHER_TOKEN"],
+                &["env-file-value"],
+                false,
+            ),
+        ] {
+            let found = Scanner::default().mask_result(&mut json!(text), &known);
+            let (_, sources) = found.unwrap();
+            assert_eq!(sources.variables, names, "seed {}", seed());
+            assert_eq!(sources.rules, rules, "seed {}", seed());
+            assert_eq!(sources.only_variables, only_variables, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_of_words_goes_only_where_it_is_no_part_of_a_name() {
+        let nothing = KnownValues::default();
+        let mut scanner = Scanner::default();
+        let rule = "version = 1\n[[rules]]\nid = \"zone\"\nregex = 'zone=([a-z0-9-]+)'\n";
+        scanner.add_rules("secrets.toml".into(), rule).unwrap();
+        for (value, copies, expected) in [
+            ("quiet-harbor", "(quiet-harbor)", "([REDACTED])"),
+            ("quiet-harbor", r"a\nquiet-harbor", r"a\n[REDACTED]"),
+            ("quiet-harbor", "quiet-harbor-east", "quiet-harbor-east"),
+            ("quiet-harbor", "quiet-harbor_x", "quiet-harbor_x"),
+            ("quiet-harbor", "the-quiet-harbor", "the-quiet-harbor"),
+            ("quiet-harbor", "nquiet-harbor", "nquiet-harbor"),
+            ("quiet-harbor", "-pquiet-harbor", "-p[REDACTED]"),
+            ("quiet-harbor", "x-pquiet-harbor", "x-pquiet-harbor"),
+            ("quiet-harbor", "${A:-quiet-harbor}", "${A:-[REDACTED]}"),
+            ("quiet-harbor", "${A_1-quiet-harbor}", "${A_1-[REDACTED]}"),
+            ("quietharbor", "got quietharbor.", "got [REDACTED]."),
+            ("quietharbor", "quietharbors", "quietharbors"),
+            ("quiet", "quiet", "quiet"),
+            ("harbor7", "a xharbor7_", "a x[REDACTED]_"),
+            ("oak7", "a oak7.", "a [REDACTED]."),
+            ("oak7", "-poak7", "-p[REDACTED]"),
+            ("oak7", "oak72 xoak7", "oak72 xoak7"),
+            ("ab7", "ab7", "ab7"),
+            ("quiet-harbor-7", "x-quiet-harbor-7x", "x-[REDACTED]x"),
+        ] {
+            let text = format!("zone={value} {copies}");
+            let masked = scanner.mask_text(text.as_bytes(), &nothing).unwrap();
+            let (masked, _) = masked.unwrap();
+            let expected = format!("zone=[REDACTED] {expected}");
+            assert_eq!(String::from_utf8(masked).unwrap(), expected);
+        }
+        for (copies, expected) in [
+            ("(quiet harbor red)", "([REDACTED])"),
+            ("a quiet harbor reds", "a quiet harbor reds"),
+            ("a quiet harbor", "a quiet harbor"),
+            ("b=\"quiet harbor red sun\"", "b=\"[REDACTED] sun\""),
+        ] {
+            let text = format!("zone=quiet harbor red sun\n{copies}");
+            let masked = scanner.mask_text(text.as_bytes(), &nothing).unwrap();
+            let (masked, _) = masked.unwrap();
+            let expected = format!("zone=[REDACTED] harbor red sun\n{expected}");
+            assert_eq!(String::from_utf8(masked).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn ranges_that_touch_are_masked_each_and_those_outside_not() {
+        assert_eq!(
+            merge(vec![4..6, 0..2, 2..4, 5..8, 9..9]),
+            [0..2, 2..4, 4..8]
+        );
+        assert_eq!(replace(b"abcd", 2, &[0..2, 3..4, 6..8]), b"a[REDACTED]cd");
+    }
+
+    /// Fails unless only strings differ.
+    fn assert_same_shape(before: &Value, after: &Value, label: &str) {
+        match (before, after) {
+            (Value::String(_), Value::String(_)) => {}
+            (Value::Array(before), Value::Array(after)) => {
+                assert_eq!(before.len(), after.len(), "{label}");
+                for (before, after) in before.iter().zip(after) {
+                    assert_same_shape(before, after, label);
+                }
+            }
+            (Value::Object(before), Value::Object(after)) => {
+                assert!(before.keys().eq(after.keys()), "{label}");
+                for (before, after) in before.values().zip(after.values()) {
+                    assert_same_shape(before, after, label);
+                }
+            }
+            _ => assert_eq!(before, after, "{label}"),
+        }
+    }
+
+    #[test]
+    fn a_result_of_claude_code_keeps_what_the_host_checks() {
+        let token = fake("github-pat", seed());
+        let text = include_str!("claude-outputs.json").replace("{{SECRET}}", token.value());
+        let outputs: Value = serde_json::from_str(&text).unwrap();
+        for case in outputs["cases"].as_array().unwrap() {
+            let label = case["label"].as_str().unwrap();
+            let output = &case["output"];
+            let inputs = case["tool_input"].as_object().unwrap();
+            let paths: Vec<&str> = inputs.values().filter_map(Value::as_str).collect();
+            let known = Known {
+                paths: &paths,
+                ..Known::default()
+            };
+            let (_, masked) = mask(output, &known);
+            let mut withheld = output.clone();
+            withhold(&mut withheld);
+            for result in [&masked, &withheld] {
+                assert!(!result.to_string().contains(token.value()), "{label}");
+                assert_same_shape(output, result, label);
+                for word in case["words"].as_array().unwrap() {
+                    let mut pointer = String::new();
+                    for step in word.as_array().unwrap() {
+                        pointer.push('/');
+                        pointer += &step.as_str().map_or(step.to_string(), str::to_owned);
+                    }
+                    assert!(output.pointer(&pointer).is_some(), "{label} {pointer}");
+                    assert_eq!(
+                        output.pointer(&pointer),
+                        result.pointer(&pointer),
+                        "{label}"
+                    );
+                }
+            }
+            for path in ["/filePath", "/file/filePath"] {
+                assert_eq!(output.pointer(path), masked.pointer(path), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_withheld_result_keeps_the_shape_that_the_host_checks() {
+        let mut result = json!({
+            "type": "text",
+            "mode": "secret plan",
+            "file": {"filePath": "/w/a", "content": "x", "numLines": 1},
+            "gitDiff": {"status": "added"},
+            "empty": "",
+            "result": {"type": "text"},
+            "images": [
+                {"type": "image", "source":
+                    {"type": "base64", "media_type": "image/png", "data": "iVBO"}},
+                {"type": "image", "data": "iVBO", "mimeType": "image/png"},
+                {"type": "image", "data": "text", "mimeType": "text/plain"},
+                {"type": "pdf", "file": {"base64": "JVBE", "filePath": "/w/b"}},
+                {"base64": "iVBO", "mediaType": "image/webp"},
+                {"type": "image", "file": {"type": "image/gif", "base64": "R0lG"}},
+                {"type": "image", "source":
+                    {"type": "base64", "media_type": "text/plain", "data": "text"}},
+                {"type": "document", "source":
+                    {"type": "text", "media_type": "application/pdf", "data": "text"}},
+                {"type": "image", "file": {"type": "text/plain", "base64": "text"}},
+                {"base64": "text", "mediaType": "text/plain"},
+            ],
+        });
+        assert_eq!(withhold(&mut result), Outcome::Refusable);
+        let expected = json!({
+            "type": "text",
+            "mode": "[REDACTED]",
+            "file": {"filePath": "[REDACTED]", "content": "[REDACTED]", "numLines": 1},
+            "gitDiff": {"status": "added"},
+            "empty": "",
+            "result": {"type": "[REDACTED]"},
+            "images": [
+                {"type": "image", "source":
+                    {"type": "base64", "media_type": "image/png", "data": "iVBO"}},
+                {"type": "image", "data": "iVBO", "mimeType": "image/png"},
+                {"type": "image", "data": "[REDACTED]", "mimeType": "text/plain"},
+                {"type": "pdf", "file": {"base64": "JVBE", "filePath": "[REDACTED]"}},
+                {"base64": "iVBO", "mediaType": "image/webp"},
+                {"type": "image", "file": {"type": "image/gif", "base64": "R0lG"}},
+                {"type": "image", "source":
+                    {"type": "base64", "media_type": "text/plain", "data": "[REDACTED]"}},
+                {"type": "document", "source":
+                    {"type": "text", "media_type": "application/pdf", "data": "[REDACTED]"}},
+                {"type": "image", "file": {"type": "text/plain", "base64": "[REDACTED]"}},
+                {"base64": "[REDACTED]", "mediaType": "text/plain"},
+            ],
+        });
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn the_key_of_a_figma_file_stays_in_its_own_field() {
+        let key = fake("generic-api-key", seed());
+        let key: String = key
+            .value()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        let key = &key.repeat(2)[..22];
+        let result = json!({
+            "fileKey": key,
+            "text": format!(r#"{{"file_key": "{key}"}}"#),
+            "note": format!("api_key={key}"),
+        });
+        let known = Known {
+            is_figma: true,
+            ..Known::default()
+        };
+        let (_, masked) = mask(&result, &known);
+        assert_eq!(masked["fileKey"], key);
+        assert_eq!(masked["note"], "api_key=[REDACTED]", "seed {}", seed());
+        let mut plain = result.clone();
+        plain["note"] = "".into();
+        let (outcome, _) = mask(&plain, &known);
+        assert_eq!(outcome, Outcome::Unchanged, "seed {}", seed());
+    }
+
+    #[test]
+    fn only_what_lies_in_the_figma_field_stays() {
+        let known = Known {
+            is_figma: true,
+            ..Known::default()
+        };
+        let text = r#"zone=quiet-harbor "fileKey": "abcabcabcabcabcabcabca" zone=quiet-harbor"#;
+        for (regex, expected) in [
+            ("[abc]{22}", text.to_owned()),
+            ("zone=([a-z-]+)", text.replace("quiet-harbor", MASK)),
+            (
+                "[abc]{22}\" zone",
+                text.replace("abcabcabcabcabcabcabca\" zone", MASK),
+            ),
+        ] {
+            let mut scanner = Scanner::default();
+            let rule = format!("version = 1\n[[rules]]\nid = \"x\"\nregex = '{regex}'\n");
+            scanner.add_rules("secrets.toml".into(), &rule).unwrap();
+            let mut result = json!({ "text": text });
+            scanner.mask_result(&mut result, &known).unwrap();
+            assert_eq!(result["text"], expected, "{regex}");
+        }
+    }
+
+    #[test]
+    fn a_field_beside_the_bytes_of_an_image_is_no_part_of_it() {
+        let source = json!({"type": "base64", "media_type": "image/png", "data": "iVBO"});
+        let mut result = json!({"type": "image", "source": source, "note": {"data": "text"}});
+        withhold(&mut result);
+        assert_eq!(result["source"]["data"], "iVBO");
+        assert_eq!(result["note"]["data"], MASK);
+    }
+
+    #[test]
+    fn a_path_that_the_model_gave_stays() {
+        let token = fake("github-pat", seed());
+        let path = format!("/w/{}", token.value());
+        let result = json!({"filePath": path, "content": path});
+        let known = Known {
+            paths: &[&path],
+            ..Known::default()
+        };
+        let (_, masked) = mask(&result, &known);
+        assert_eq!(masked["filePath"], path);
+        assert_eq!(masked["content"], "/w/[REDACTED]", "seed {}", seed());
+    }
+}
