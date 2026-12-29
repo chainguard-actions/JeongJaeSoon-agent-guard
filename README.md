@@ -128,6 +128,7 @@ Hardened by [Chainguard](https://www.chainguard.dev) from the upstream action at
 | v3.8.2 | [`v3.8.2`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v3.8.2) | [`75021d0`](https://github.com/JeongJaeSoon/agent-guard/commit/75021d06052828379ad1111239ac188dc4bcdd65) | — |
 | v3.9.0 | [`v3.9.0`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v3.9.0) | [`f1afd24`](https://github.com/JeongJaeSoon/agent-guard/commit/f1afd24d4f59d8c7d567a3dbe9a272a8c1081540) | — |
 | v4.0.0-rc.1 | [`v4.0.0-rc.1`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v4.0.0-rc.1) | [`45a5d5c`](https://github.com/JeongJaeSoon/agent-guard/commit/45a5d5c2c0ee2b5874d6e1ae11faa0ddd56076ef) | [`HARDENING.md`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/blob/v4.0.0-rc.1/HARDENING.md) |
+| v4.0.0-rc.2 | [`v4.0.0-rc.2`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v4.0.0-rc.2) | [`884d39b`](https://github.com/JeongJaeSoon/agent-guard/commit/884d39b043b2bffc8db55fca8f2ac68f028ada72) | [`HARDENING.md`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/blob/v4.0.0-rc.2/HARDENING.md) |
 
 ## Privacy
 
