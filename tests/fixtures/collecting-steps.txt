@@ -1,0 +1,10 @@
+.github/workflows/ci.yml
+      - name: Require the tests to pass
+        env:
+          RESULTS: ${{ needs.test.result }} ${{ needs.answers.result }} ${{ needs.scripts.result }}
+        run: test "$RESULTS" = 'success success success'
+.github/workflows/native-platforms.yml
+      - name: Require the program of every platform
+        env:
+          RESULT: ${{ needs.program.result }}
+        run: test "$RESULT" = success

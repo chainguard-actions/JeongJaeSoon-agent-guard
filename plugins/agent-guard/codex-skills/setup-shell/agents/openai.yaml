@@ -1,0 +1,7 @@
+interface:
+  display_name: "Set Up Agent Guard Shell"
+  short_description: "Add agent-guard and agx to bash and zsh"
+  default_prompt: "Use $agent-guard:setup-shell to add or refresh the agent-guard and agx commands in my bash and zsh shells."
+
+policy:
+  allow_implicit_invocation: false
