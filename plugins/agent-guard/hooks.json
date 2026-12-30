@@ -1,0 +1,69 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|apply_patch|Agent|Task|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=${PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- codex hook-pre-tool \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 2'",
+            "timeout": 60,
+            "statusMessage": "agent-guard: checking tool call"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|apply_patch|Agent|Task|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=${PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- codex hook-post-tool \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 2'",
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning tool output"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=${PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- codex hook-stop \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 0'",
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning changes"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=${PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- codex hook-session-start \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 0'",
+            "timeout": 5,
+            "statusMessage": "agent-guard: checking setup"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'r=${PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- codex hook-user-prompt \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 2'",
+            "timeout": 10,
+            "statusMessage": "agent-guard: scanning prompt"
+          }
+        ]
+      }
+    ]
+  }
+}
