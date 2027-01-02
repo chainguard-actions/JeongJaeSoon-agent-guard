@@ -132,6 +132,7 @@ Hardened by [Chainguard](https://www.chainguard.dev) from the upstream action at
 | v4.0.0-rc.3 | [`v4.0.0-rc.3`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v4.0.0-rc.3) | [`b662dbe`](https://github.com/JeongJaeSoon/agent-guard/commit/b662dbedc7e1d9694cc36220a6421fc292b01964) | [`HARDENING.md`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/blob/v4.0.0-rc.3/HARDENING.md) |
 | v4.0.0-rc.4 | [`v4.0.0-rc.4`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v4.0.0-rc.4) | [`7721261`](https://github.com/JeongJaeSoon/agent-guard/commit/7721261d67cf2b18378ce356a166f42ae238d397) | [`HARDENING.md`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/blob/v4.0.0-rc.4/HARDENING.md) |
 | v4.0.0-rc.5 | [`v4.0.0-rc.5`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v4.0.0-rc.5) | [`12753c9`](https://github.com/JeongJaeSoon/agent-guard/commit/12753c9162b90ce8bda3a36cb44ce36cdd72d329) | [`HARDENING.md`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/blob/v4.0.0-rc.5/HARDENING.md) |
+| v4.0.0-rc.6 | [`v4.0.0-rc.6`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/tree/v4.0.0-rc.6) | [`88877d3`](https://github.com/JeongJaeSoon/agent-guard/commit/88877d3d9855bba68247d6a2ce839980f47a99f8) | [`HARDENING.md`](https://github.com/chainguard-actions/JeongJaeSoon-agent-guard/blob/v4.0.0-rc.6/HARDENING.md) |
 
 ## Privacy
 
