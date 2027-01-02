@@ -1,0 +1,84 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Read|NotebookRead|Grep|Glob|Bash|WebFetch|WebSearch|apply_patch|Agent|Task|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "r=${CLAUDE_PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- claude hook-pre-tool \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where CLAUDE_PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 2",
+            "timeout": 60,
+            "statusMessage": "agent-guard: checking tool call",
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|apply_patch|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|Monitor|LSP|ListMcpResourcesTool|ReadMcpResourceTool|REPL|Eval|Poll|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "r=${CLAUDE_PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- claude hook-post-tool \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where CLAUDE_PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 2",
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning tool output"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|apply_patch|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|Monitor|LSP|ListMcpResourcesTool|ReadMcpResourceTool|REPL|Eval|Poll|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "r=${CLAUDE_PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- claude hook-post-tool-failure \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where CLAUDE_PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 0",
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning failed tool output"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "r=${CLAUDE_PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- claude hook-stop \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where CLAUDE_PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 0",
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning changes"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "r=${CLAUDE_PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- claude hook-session-start \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where CLAUDE_PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 0",
+            "timeout": 5,
+            "statusMessage": "agent-guard: checking setup"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "r=${CLAUDE_PLUGIN_ROOT:-}; [ -f \"$r/hooks/run\" ] || r=${r%/*}/current; [ -f \"$r/hooks/run\" ] && set -- claude hook-user-prompt \"$r\" && . \"$r/hooks/run\"; cat >/dev/null; echo \"agent-guard: the plugin is not where CLAUDE_PLUGIN_ROOT says, so nothing was checked; start a new session or install the plugin again\" >&2; exit 2",
+            "timeout": 10,
+            "statusMessage": "agent-guard: scanning prompt",
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}
